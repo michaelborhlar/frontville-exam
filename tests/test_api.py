@@ -120,6 +120,11 @@ with TestClient(app) as cl:
     r = cl.post("/api/admin/logo", headers=H, files={"file": ("l.png", png, "image/png")})
     check("logo upload", r.status_code == 200)
     check("logo served", cl.get("/api/logo").headers["content-type"] == "image/png")
+    ri = cl.post("/api/admin/upload-image", headers=H, files={"file": ("q.png", png, "image/png")})
+    check("question image upload", ri.status_code == 200)
+    rg = cl.get(ri.json()["url"])
+    check("question image served from database", rg.status_code == 200 and rg.content == png)
+    check("bad upload path blocked", cl.get("/uploads/nope.png").status_code == 404)
     r = cl.post("/api/admin/logo", headers=H, files={"file": ("x.png", b"<svg onload=alert(1)>", "image/png")})
     check("non-image logo rejected", r.status_code == 400)
 

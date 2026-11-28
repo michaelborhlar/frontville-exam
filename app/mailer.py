@@ -11,7 +11,7 @@ import time
 from email.message import EmailMessage
 from email.utils import formataddr
 
-from .db import conn, get_setting, now
+from .db import conn, get_setting, now, rest_if_idle
 
 log = logging.getLogger("mailer")
 
@@ -133,7 +133,8 @@ def _worker():
                     c.close()
         except Exception:
             log.exception("mail worker")
-        time.sleep(0.5 if busy else 2)
+        if busy or not rest_if_idle():
+            time.sleep(0.5 if busy else 2)
 
 
 def _fail(c, row, err: str):

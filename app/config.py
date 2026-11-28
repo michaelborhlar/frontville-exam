@@ -13,10 +13,17 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+
 def _load_secret() -> str:
     env = os.environ.get("SECRET_KEY")
     if env:
         return env
+    if USE_PG:  # no persistent disk on free hosts: derive a stable key from the database URL
+        import hashlib
+        return hashlib.sha256(("frontville|" + DATABASE_URL).encode()).hexdigest()
     f = DATA_DIR / ".secret"
     if f.exists():
         return f.read_text().strip()

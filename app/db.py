@@ -1,12 +1,14 @@
 """SQLite storage, settings and time helpers."""
 import json
 import os
+import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .config import DB_PATH
+from .config import DATABASE_URL, DB_PATH, USE_PG
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
@@ -115,6 +117,12 @@ CREATE TABLE IF NOT EXISTS outbox (
   sent_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, next_try);
+
+CREATE TABLE IF NOT EXISTS files (
+  name TEXT PRIMARY KEY,
+  mime TEXT NOT NULL,
+  data BLOB NOT NULL
+);
 """
 
 DEFAULT_SETTINGS = {
@@ -142,7 +150,117 @@ DEFAULT_SETTINGS = {
 SECRET_KEYS = {"smtp_pass", "ai_key", "admin_hash"}
 
 
-def conn() -> sqlite3.Connection:
+# ---------- Postgres (optional): used when DATABASE_URL is set, e.g. a free Neon database ----------
+# A small adapter makes psycopg behave like the sqlite3 API the rest of the code uses
+# (c.execute(...).fetchone(), "?" placeholders, cur.lastrowid, c.commit(), c.close()).
+
+_ID_TABLES = {"exams", "questions", "makeups", "attempts", "events", "outbox"}
+_pool = None
+_pool_lock = threading.Lock()
+
+
+def _pg_sql(sql: str) -> tuple[str, bool]:
+    sql = sql.replace("%", "%%").replace("?", "%s")
+    head = sql.lstrip()[:30].upper()
+    if head.startswith("INSERT OR IGNORE"):
+        sql = re.sub(r"(?i)INSERT\s+OR\s+IGNORE", "INSERT", sql, count=1).rstrip().rstrip(";")
+        sql += " ON CONFLICT DO NOTHING"
+    want_id = False
+    m = re.match(r"(?is)\s*INSERT\s+INTO\s+(\w+)", sql)
+    if m and m.group(1).lower() in _ID_TABLES and "RETURNING" not in sql.upper():
+        sql = sql.rstrip().rstrip(";") + " RETURNING id"
+        want_id = True
+    return sql, want_id
+
+
+class _PgCursor:
+    def __init__(self, cur, lastrowid=None):
+        self._cur = cur
+        self.lastrowid = lastrowid
+        self.rowcount = cur.rowcount
+
+    def fetchone(self):
+        return self._cur.fetchone() if self._cur.description else None
+
+    def fetchall(self):
+        return self._cur.fetchall() if self._cur.description else []
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _PgConn:
+    def __init__(self, raw, pool):
+        self._raw, self._pool = raw, pool
+
+    def execute(self, sql: str, params=()):
+        sql, want_id = _pg_sql(sql)
+        cur = self._raw.cursor()
+        cur.execute(sql, tuple(params) if params else None)
+        lastid = None
+        if want_id:
+            r = cur.fetchone()
+            lastid = r["id"] if r else None
+        return _PgCursor(cur, lastid)
+
+    def executescript(self, script: str):
+        self._raw.cursor().execute(script)
+        self._raw.commit()
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        self._raw.rollback()
+
+    def close(self):
+        if self._raw is None:
+            return
+        raw, self._raw = self._raw, None
+        try:
+            raw.rollback()
+        except Exception:
+            pass
+        self._pool.putconn(raw)
+
+
+def _get_pool():
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                from psycopg.rows import dict_row
+                from psycopg_pool import ConnectionPool
+
+                url = DATABASE_URL
+                if url.startswith("postgres://"):
+                    url = "postgresql://" + url[len("postgres://"):]
+                _pool = ConnectionPool(
+                    url,
+                    min_size=1,
+                    max_size=int(os.environ.get("DB_POOL_MAX", "8")),
+                    kwargs={"row_factory": dict_row, "autocommit": False},
+                    check=ConnectionPool.check_connection,  # Neon sleeps; drop dead connections
+                    max_idle=240,
+                    max_lifetime=1800,
+                    timeout=40,
+                    open=True,
+                )
+                _pool.wait(timeout=60)
+    return _pool
+
+
+def pg_schema() -> str:
+    t = SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+    t = re.sub(r"\bINTEGER\b", "BIGINT", t)
+    t = re.sub(r"\bREAL\b", "DOUBLE PRECISION", t)
+    return t.replace(" BLOB ", " BYTEA ")
+
+
+def conn():
+    if USE_PG:
+        pool = _get_pool()
+        return _PgConn(pool.getconn(), pool)
     c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
@@ -160,11 +278,36 @@ def get_db():
         c.close()
 
 
+# ---------- activity tracking: lets background threads rest when nobody is using the site,
+# so a free Neon database can go to sleep (and Render's free web service too).
+_last_activity = time.time()
+
+
+def touch():
+    global _last_activity
+    _last_activity = time.time()
+
+
+def idle_seconds() -> float:
+    return time.time() - _last_activity
+
+
+def rest_if_idle() -> bool:
+    """Background threads call this each loop. With Postgres and no visitors for 30 min,
+    sleep up to 15 min (waking at once when someone shows up). Returns True if it rested."""
+    if not USE_PG or idle_seconds() <= 1800:
+        return False
+    end = time.time() + 900
+    while time.time() < end and idle_seconds() > 1800:
+        time.sleep(5)
+    return True
+
+
 def init_db():
     from .security import hash_password
 
     c = conn()
-    c.executescript(SCHEMA)
+    c.executescript(pg_schema() if USE_PG else SCHEMA)
     for k, v in DEFAULT_SETTINGS.items():
         c.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
     row = c.execute("SELECT value FROM settings WHERE key='admin_hash'").fetchone()
@@ -181,7 +324,7 @@ def init_db():
     c.close()
 
 
-def get_setting(key: str, default: str = "", c: sqlite3.Connection | None = None) -> str:
+def get_setting(key: str, default: str = "", c=None) -> str:
     own = c is None
     c = c or conn()
     try:
@@ -192,7 +335,7 @@ def get_setting(key: str, default: str = "", c: sqlite3.Connection | None = None
             c.close()
 
 
-def set_settings(c: sqlite3.Connection, values: dict):
+def set_settings(c, values: dict):
     for k, v in values.items():
         c.execute(
             "INSERT INTO settings(key, value) VALUES (?, ?) "
@@ -200,6 +343,25 @@ def set_settings(c: sqlite3.Connection, values: dict):
             (k, str(v)),
         )
     c.commit()
+
+
+# ---------- uploaded pictures live in the database (survives hosts with no persistent disk)
+
+def save_file(c, name: str, mime: str, data: bytes):
+    c.execute("INSERT INTO files(name, mime, data) VALUES (?,?,?) "
+              "ON CONFLICT(name) DO UPDATE SET mime=excluded.mime, data=excluded.data", (name, mime, data))
+    c.commit()
+
+
+def delete_file(c, name: str):
+    if name:
+        c.execute("DELETE FROM files WHERE name=?", (name,))
+        c.commit()
+
+
+def load_file(c, name: str):
+    row = c.execute("SELECT mime, data FROM files WHERE name=?", (name,)).fetchone()
+    return (row["mime"], bytes(row["data"])) if row else None
 
 
 def get_classes(c=None) -> list[str]:

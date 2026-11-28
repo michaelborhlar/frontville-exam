@@ -15,9 +15,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import ai, logic, mailer
-from .config import MAX_UPLOAD_MB, STATIC_DIR, UPLOAD_DIR
-from .db import (conn, epoch_to_local, get_classes, get_db, get_setting, init_db, local_to_epoch,
-                 now, set_settings)
+from .config import MAX_UPLOAD_MB, STATIC_DIR, UPLOAD_DIR, USE_PG
+from .db import (conn, delete_file, epoch_to_local, get_classes, get_db, get_setting, rest_if_idle,
+                 init_db, load_file, local_to_epoch, now, save_file, set_settings, touch)
 from .security import (check_password, hash_password, login_blocked, login_failed, login_ok,
                        make_token, verify_token)
 
@@ -28,6 +28,8 @@ log = logging.getLogger("exam")
 
 def _sweeper():
     while True:
+        # On a free hosted database, rest when nobody has used the site for a while.
+        rest_if_idle()
         try:
             c = conn()
             try:
@@ -48,6 +50,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Frontville Exam Platform", lifespan=lifespan, docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def _activity(request: Request, call_next):
+    if request.url.path.startswith("/api/"):
+        touch()
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -198,7 +207,10 @@ def public_config(c=Depends(get_db)):
 @app.get("/api/logo")
 def logo(c=Depends(get_db)):
     f = get_setting("logo_file", "", c)
-    path = UPLOAD_DIR / f if f else None
+    hit = load_file(c, f) if f else None
+    if hit:
+        return Response(hit[1], media_type=hit[0], headers={"Cache-Control": "no-cache"})
+    path = UPLOAD_DIR / f if f else None  # older installs kept the logo on disk
     if not path or not path.exists():
         path = STATIC_DIR / "default-logo.png"
     return FileResponse(path, headers={"Cache-Control": "no-cache"})
@@ -531,6 +543,9 @@ def put_settings(b: SettingsIn, _=Depends(admin_required), c=Depends(get_db)):
     return {"ok": True}
 
 
+_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+
+
 def _sniff_image(data: bytes):
     if data[:8] == b"\x89PNG\r\n\x1a\n": return ".png"
     if data[:3] == b"\xff\xd8\xff": return ".jpg"
@@ -555,12 +570,10 @@ async def upload_logo(file: UploadFile = File(...), _=Depends(admin_required), c
     if not ext:
         raise HTTPException(400, "Please upload a PNG, JPG or WEBP picture.")
     name = f"logo-{int(time.time())}{ext}"
-    (UPLOAD_DIR / name).write_bytes(data)
+    save_file(c, name, _MIME[ext], data)
     old = get_setting("logo_file", "", c)
     set_settings(c, {"logo_file": name})
-    if old and (UPLOAD_DIR / old).exists():
-        try: (UPLOAD_DIR / old).unlink()
-        except OSError: pass
+    delete_file(c, old)
     return {"logo_url": "/api/logo?v=" + name}
 
 
@@ -568,21 +581,19 @@ async def upload_logo(file: UploadFile = File(...), _=Depends(admin_required), c
 def reset_logo(_=Depends(admin_required), c=Depends(get_db)):
     old = get_setting("logo_file", "", c)
     set_settings(c, {"logo_file": ""})
-    if old and (UPLOAD_DIR / old).exists():
-        try: (UPLOAD_DIR / old).unlink()
-        except OSError: pass
+    delete_file(c, old)
     return {"ok": True}
 
 
 @app.post("/api/admin/upload-image")
-async def upload_question_image(file: UploadFile = File(...), _=Depends(admin_required)):
+async def upload_question_image(file: UploadFile = File(...), _=Depends(admin_required), c=Depends(get_db)):
     data = await _read_upload(file, 5)
     ext = _sniff_image(data)
     if not ext:
         raise HTTPException(400, "Please upload a PNG, JPG, GIF or WEBP picture.")
     import secrets
     name = f"q-{secrets.token_hex(8)}{ext}"
-    (UPLOAD_DIR / name).write_bytes(data)
+    save_file(c, name, _MIME[ext], data)
     return {"url": f"/uploads/{name}"}
 
 
@@ -1035,7 +1046,19 @@ def regrade(exam_id: int, _=Depends(admin_required), c=Depends(get_db)):
 
 # --------------------------------------------------------------------------- static
 
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+@app.get("/uploads/{name}", include_in_schema=False)
+def uploaded_file(name: str, c=Depends(get_db)):
+    if "/" in name or "\\" in name or name.startswith("."):
+        raise HTTPException(404)
+    hit = load_file(c, name)
+    if hit:
+        return Response(hit[1], media_type=hit[0], headers={"Cache-Control": "public, max-age=86400"})
+    path = UPLOAD_DIR / name  # older installs kept pictures on disk
+    if path.is_file():
+        return FileResponse(path)
+    raise HTTPException(404)
+
+
 app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
 
 
