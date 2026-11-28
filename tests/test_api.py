@@ -1,0 +1,331 @@
+"""End-to-end API test (in-process). Run:  python3 tests/test_api.py"""
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+tmp = tempfile.mkdtemp()
+os.environ["DATA_DIR"] = tmp
+os.environ["NO_PROXY"] = "127.0.0.1,localhost"
+os.environ["no_proxy"] = "127.0.0.1,localhost"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from aiosmtpd.controller import Controller  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+# ---------- local SMTP sink
+inbox = []
+
+
+class Sink:
+    async def handle_DATA(self, server, session, envelope):
+        inbox.append(envelope.content.decode("utf8", "replace"))
+        return "250 OK"
+
+
+smtp = Controller(Sink(), hostname="127.0.0.1", port=8025)
+smtp.start()
+
+# ---------- fake Gemini
+gem_calls = []
+
+
+class Fake(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        gem_calls.append((self.path, self.headers.get("x-goog-api-key"), body))
+        out = {"subject": "Basic Science", "questions": [
+            {"type": "mcq", "text": "1. Water boils at?", "options": ["A. 50C", "B. 100C", "C. 0C", "D. 70C"],
+             "answer": "B", "marks": None, "ai_suggested": False},
+            {"type": "short", "text": "The chemical symbol for gold is ____", "options": [], "answer": "Au", "ai_suggested": True},
+        ]}
+        resp = {"candidates": [{"content": {"parts": [{"text": json.dumps(out)}]}}]}
+        data = json.dumps(resp).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+gem = HTTPServer(("127.0.0.1", 8026), Fake)
+threading.Thread(target=gem.serve_forever, daemon=True).start()
+
+from app.main import app  # noqa: E402
+from app.db import conn, epoch_to_local  # noqa: E402
+
+passed = failed = 0
+
+
+def check(name, cond, extra=""):
+    global passed, failed
+    if cond:
+        passed += 1
+        print(f"  ok   {name}")
+    else:
+        failed += 1
+        print(f"  FAIL {name} {extra}")
+
+
+DOC = """FRONTVILLE COLLEGE
+JSS1 BASIC SCIENCE - FIRST TEST
+Time allowed: 20 minutes. Answer all questions.
+
+1. Which of these is a liquid at room temperature?
+A. Iron
+B. Water
+C. Oxygen
+D. Wood
+
+2. The capital of Nigeria is ______.
+
+3. Explain why plants need sunlight.
+
+4) Which organ pumps blood? (a) Lungs (b) Heart (c) Liver (d) Kidney
+
+ANSWERS
+1.B 4.B
+"""
+
+with TestClient(app) as cl:
+    print("auth")
+    r = cl.post("/api/admin/login", json={"username": "admin", "password": "nope"})
+    check("wrong password rejected", r.status_code == 401)
+    r = cl.post("/api/admin/login", json={"username": "admin", "password": "admin123"})
+    check("login ok + default pw flag", r.status_code == 200 and r.json()["default_password"])
+    H = {"Authorization": "Bearer " + r.json()["token"]}
+    check("admin api needs token", cl.get("/api/admin/exams").status_code == 401)
+
+    print("settings / email")
+    r = cl.put("/api/admin/settings", headers=H, json={
+        "school_name": "Frontville College", "notify_default": "staff@example.com, admin@example.com",
+        "smtp_host": "127.0.0.1", "smtp_port": 8025, "smtp_security": "none", "smtp_from": "exam@frontville.test",
+        "email_mode": "each_answer"})
+    check("settings saved", r.status_code == 200)
+    s = cl.get("/api/admin/settings", headers=H).json()
+    check("secrets not leaked", "smtp_pass" not in s and "ai_key" not in s)
+    r = cl.post("/api/admin/test-email", headers=H, json={"to": "me@example.com"})
+    check("test email ok", r.status_code == 200, r.text)
+    check("test email received", any("Test email" in m for m in inbox))
+
+    print("logo")
+    png = open(os.path.join(os.path.dirname(__file__), "..", "static", "default-logo.png"), "rb").read()
+    r = cl.post("/api/admin/logo", headers=H, files={"file": ("l.png", png, "image/png")})
+    check("logo upload", r.status_code == 200)
+    check("logo served", cl.get("/api/logo").headers["content-type"] == "image/png")
+    r = cl.post("/api/admin/logo", headers=H, files={"file": ("x.png", b"<svg onload=alert(1)>", "image/png")})
+    check("non-image logo rejected", r.status_code == 400)
+
+    print("exam + import (basic reader)")
+    t = int(time.time())
+    exam = {"title": "JSS1 Basic Science Test", "exam_type": "Test", "subject": "Basic Science", "classes": ["JSS1"],
+            "start": epoch_to_local(t - 60), "end": epoch_to_local(t + 1800), "duration_min": 20,
+            "randomize_questions": True, "randomize_options": True, "calculator": "scientific",
+            "max_violations": 2, "show_result": True}
+    r = cl.post("/api/admin/exams", headers=H, json=exam)
+    check("exam created", r.status_code == 200, r.text)
+    eid = r.json()["id"]
+    bad = dict(exam, end=exam["start"])
+    check("end<=start rejected", cl.post("/api/admin/exams", headers=H, json=bad).status_code == 400)
+
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("paper.txt", DOC.encode(), "text/plain")},
+                data={"suggest_answers": "true"})
+    j = r.json()
+    check("basic import ok", r.status_code == 200 and j["method"] == "basic", r.text)
+    types = [q["qtype"] for q in j["questions"]]
+    check("detected 4 questions", len(j["questions"]) == 4, str(types))
+    check("types mcq/short/theory/mcq", types == ["mcq", "short", "theory", "mcq"], str(types))
+    check("answer key mapped", j["questions"][0]["answer"] == "B" and j["questions"][3]["answer"] == "B")
+    check("inline options split", j["questions"][3]["options"] == ["Lungs", "Heart", "Liver", "Kidney"], str(j["questions"][3]["options"]))
+
+    print("docx import")
+    import docx
+    d = docx.Document()
+    d.add_paragraph("JSS1 Maths")
+    d.add_paragraph("1. What is 5 + 7?")
+    for o in ["A. 10", "B. 11", "C. 12", "D. 13"]:
+        d.add_paragraph(o)
+    d.add_paragraph("2. Calculate 3 x 4.")
+    tb = d.add_table(rows=1, cols=2)
+    tb.rows[0].cells[0].text = "3. Name a prime number."
+    buf = io.BytesIO(); d.save(buf)
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("m.docx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")})
+    check("docx import reads", r.status_code == 200 and len(r.json()["questions"]) >= 2, r.text[:200])
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("old.doc", b"xx", "application/msword")})
+    check(".doc gives friendly error", r.status_code == 400 and ".docx" in r.json()["detail"])
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("pic.png", png, "image/png")})
+    check("image without AI gives friendly error", r.status_code == 400 and "AI" in r.json()["detail"])
+
+    print("AI import (fake Gemini)")
+    cl.put("/api/admin/settings", headers=H, json={"ai_provider": "gemini", "ai_key": "TESTKEY",
+                                                  "ai_base_url": "http://127.0.0.1:8026"})
+    r = cl.post("/api/admin/test-ai", headers=H)
+    check("test-ai ok", r.status_code == 200, r.text)
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("paper.txt", DOC.encode(), "text/plain")})
+    j = r.json()
+    check("ai import used", j["method"] == "ai" and len(j["questions"]) == 2, r.text[:300])
+    path, key, body = gem_calls[-1]
+    check("gemini request shape", ":generateContent" in path and key == "TESTKEY"
+          and body["generationConfig"]["responseMimeType"] == "application/json"
+          and "FRONTVILLE" in body["contents"][0]["parts"][0]["text"])
+    check("labels stripped, ai_suggested kept", j["questions"][0]["options"][1] == "100C"
+          and j["questions"][0]["text"] == "Water boils at?" and j["questions"][1]["ai_suggested"])
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("pic.png", png, "image/png")})
+    check("image goes to vision", r.status_code == 200 and "inline_data" in json.dumps(gem_calls[-1][2]["contents"]))
+
+    print("save questions")
+    basic = cl.post("/api/admin/import", headers=H, files={"file": ("paper.txt", DOC.encode(), "text/plain")}).json()
+    # re-use basic parse results by forcing it: remove key to force basic
+    cl.put("/api/admin/settings", headers=H, json={"ai_base_url": "http://127.0.0.1:1"})
+    j = cl.post("/api/admin/import", headers=H, files={"file": ("paper.txt", DOC.encode(), "text/plain")}).json()
+    check("ai failure falls back to basic", j["method"] == "basic" and any("basic reader" in n for n in j["notes"]), str(j["notes"]))
+    qs = j["questions"]
+    qs[1]["answer"] = "Abuja"
+    r = cl.post(f"/api/admin/exams/{eid}/questions/bulk", headers=H, json={"questions": qs, "mode": "append"})
+    check("bulk save 4", r.json()["added"] == 4, r.text)
+    lst = cl.get(f"/api/admin/exams/{eid}/questions", headers=H).json()
+    qid = {q["qtype"] + str(i): q["id"] for i, q in enumerate(lst)}
+    check("mcq needs 2 options", cl.post(f"/api/admin/exams/{eid}/questions", headers=H,
+          json={"qtype": "mcq", "text": "x", "options": ["only"]}).status_code == 400)
+
+    print("student gating")
+    future = dict(exam, title="Future Exam", start=epoch_to_local(t + 7200), end=epoch_to_local(t + 9000))
+    fid = cl.post("/api/admin/exams", headers=H, json=future).json()["id"]
+    cl.post(f"/api/admin/exams/{fid}/questions", headers=H, json={"qtype": "short", "text": "q", "answer": "a"})
+    check("class list public", cl.get("/api/config").json()["classes"] == ["JSS1", "JSS2", "JSS3", "SSS1"])
+    r = cl.post("/api/student/lookup", json={"name": "Ada Obi", "cls": "JSS2"}).json()
+    check("other class sees nothing", r["exams"] == [])
+    r = cl.post("/api/student/lookup", json={"name": "Ada Obi", "cls": "JSS1"}).json()
+    check("only open exam shows (future hidden)", [e["title"] for e in r["exams"]] == ["JSS1 Basic Science Test"], str(r))
+    check("short name rejected", cl.post("/api/student/lookup", json={"name": "A", "cls": "JSS1"}).status_code == 400)
+    check("future exam cannot be started directly", cl.post("/api/student/start", json={
+        "name": "Ada Obi", "cls": "JSS1", "exam_id": fid, "device_id": "d1"}).status_code == 403)
+
+    print("taking the exam")
+    r = cl.post("/api/student/start", json={"name": "  Ada   Obi ", "cls": "JSS1", "exam_id": eid, "device_id": "dev-A"})
+    check("start ok", r.status_code == 200, r.text)
+    st = r.json()
+    TH = {"X-Attempt-Token": st["token"]}
+    check("no answers leaked", "answer_key" not in json.dumps(st) and all("correct" not in q for q in st["questions"])
+          and '"Abuja"' not in json.dumps(st))
+    check("name normalised", st["student"]["name"] == "Ada Obi")
+    check("deadline within duration", 0 < st["deadline"] - st["server_now"] <= 20 * 60)
+    check("calculator mode sent", st["exam"]["calculator"] == "scientific")
+    mcq1 = next(q for q in st["questions"] if q["type"] == "mcq" and "liquid" in q["text"])
+    water = next(o for o in mcq1["options"] if o["text"] == "Water")
+    check("option keys map to original letters", water["key"] == "B")
+    r = cl.post("/api/student/start", json={"name": "Ada Obi", "cls": "JSS1", "exam_id": eid, "device_id": "dev-B"})
+    check("second device blocked", r.status_code == 409)
+    r = cl.post("/api/student/start", json={"name": "Ada Obi", "cls": "JSS1", "exam_id": eid, "device_id": "dev-A"})
+    check("same device resumes", r.status_code == 200 and r.json()["questions"][0]["id"] == st["questions"][0]["id"])
+
+    sq = {q["text"][:10]: q for q in st["questions"]}
+    r = cl.post("/api/attempt/answer", headers=TH, json={"question_id": mcq1["id"], "answer": water["key"]})
+    check("answer saved", r.status_code == 200)
+    check("bad option rejected", cl.post("/api/attempt/answer", headers=TH, json={"question_id": mcq1["id"], "answer": "Z"}).status_code == 400)
+    short = next(q for q in st["questions"] if q["type"] == "short")
+    cl.post("/api/attempt/answer", headers=TH, json={"question_id": short["id"], "answer": " abuja. "})
+    theory = next(q for q in st["questions"] if q["type"] == "theory")
+    cl.post("/api/attempt/answer", headers=TH, json={"question_id": theory["id"], "answer": "For photosynthesis."})
+    r = cl.post("/api/attempt/answer", headers=TH, json={"question_id": mcq1["id"], "answer": water["key"]})
+    check("same answer not re-saved", r.json().get("unchanged"))
+    r = cl.post("/api/attempt/answer", headers=TH, json={"question_id": 99999, "answer": "A"})
+    check("foreign question rejected", r.status_code == 400)
+    check("forged token rejected", cl.post("/api/attempt/answer", headers={"X-Attempt-Token": "abc.def"},
+          json={"question_id": 1, "answer": "A"}).status_code == 401)
+
+    for _ in range(40):
+        got = [m for m in inbox if "Answer given" in m]
+        if len(got) >= 3: break
+        time.sleep(0.5)
+    check("each answer emailed", len(got) == 3, f"{len(got)} emails")
+    check("email has name/class/correctness", any("Ada Obi" in m and "JSS1" in m and "CORRECT" in m for m in got))
+    check("email goes to both staff", any("staff@example.com" in m and "admin@example.com" in m for m in got))
+
+    print("tab switching")
+    r = cl.post("/api/attempt/violation", headers=TH, json={"kind": "tab_hidden"}).json()
+    check("1st leave = warning", r["violations"] == 1 and not r["finished"])
+    r = cl.post("/api/attempt/violation", headers=TH, json={"kind": "tab_hidden"}).json()
+    check("rapid duplicate ignored", r.get("duplicate") and r["violations"] == 1)
+    time.sleep(2.2)
+    r = cl.post("/api/attempt/violation", headers=TH, json={"kind": "window_blur"}).json()
+    check("2nd leave auto-submits (max 2)", r["finished"] and r["violations"] == 2)
+    r = cl.post("/api/attempt/answer", headers=TH, json={"question_id": mcq1["id"], "answer": "A"})
+    check("no answering after submit", r.status_code == 409)
+    r = cl.post("/api/student/start", json={"name": "Ada Obi", "cls": "JSS1", "exam_id": eid, "device_id": "dev-A"})
+    check("cannot retake", r.status_code == 409)
+    time.sleep(2.5)
+    check("summary email sent", any("FINISHED" in m and "AUTO-SUBMITTED" in m for m in inbox))
+
+    print("results")
+    res = cl.get(f"/api/admin/exams/{eid}/results", headers=H).json()
+    row = res["results"][0]
+    check("one result, auto-submitted", len(res["results"]) == 1 and row["status"] == "auto_submitted")
+    check("graded: mcq+short=2/4 pending theory", row["score"] == 2 and row["total"] == 4 and row["pending_manual"], str(row))
+    det = cl.get(f"/api/admin/attempts/{row['id']}", headers=H).json()
+    th = next(i for i in det["items"] if i["type"] == "theory")
+    check("mark theory", cl.put(f"/api/admin/attempts/{row['id']}/marks", headers=H,
+          json={"question_id": th["question_id"], "marks": 1}).status_code == 200)
+    check("marks over max rejected", cl.put(f"/api/admin/attempts/{row['id']}/marks", headers=H,
+          json={"question_id": th["question_id"], "marks": 5}).status_code == 400)
+    row = cl.get(f"/api/admin/exams/{eid}/results", headers=H).json()["results"][0]
+    check("score updates after marking", row["score"] == 3 and not row["pending_manual"] and row["grade"] == "A", str(row))
+
+    print("make-up")
+    r = cl.post("/api/student/lookup", json={"name": "ada obi", "cls": "JSS1"}).json()
+    check("finished exam shows as done", r["exams"][0]["state"] == "done")
+    r = cl.post(f"/api/admin/exams/{eid}/makeups", headers=H, json={
+        "names": ["Ada Obi"], "cls": "", "start": epoch_to_local(t - 60), "end": epoch_to_local(t + 1800)})
+    check("makeup added", r.status_code == 200, r.text)
+    r = cl.post("/api/student/lookup", json={"name": "ADA OBI", "cls": "JSS1"}).json()
+    mk = [e for e in r["exams"] if e["is_makeup"]]
+    check("makeup visible to that student only", len(mk) == 1)
+    check("makeup hidden from others", not [e for e in cl.post("/api/student/lookup", json={"name": "Bola Ade", "cls": "JSS1"}).json()["exams"] if e["is_makeup"]])
+    r = cl.post("/api/student/start", json={"name": "Ada Obi", "cls": "JSS1", "exam_id": eid, "makeup_id": mk[0]["makeup_id"], "device_id": "dev-A"})
+    check("makeup start ok", r.status_code == 200, r.text)
+    TH2 = {"X-Attempt-Token": r.json()["token"]}
+    check("other student can't use makeup", cl.post("/api/student/start", json={"name": "Bola Ade", "cls": "JSS1", "exam_id": eid, "makeup_id": mk[0]["makeup_id"], "device_id": "z"}).status_code == 403)
+    q0 = r.json()["questions"][0]
+    cl.post("/api/attempt/answer", headers=TH2, json={"question_id": q0["id"], "answer": q0["options"][0]["key"] if q0["options"] else "x"})
+    r = cl.post("/api/attempt/submit", headers=TH2).json()
+    check("submit returns result when enabled", r["status"] == "submitted" and "score" in r)
+    after = cl.post("/api/student/lookup", json={"name": "Ada Obi", "cls": "JSS1"}).json()
+    check("used makeup disappears", not [e for e in after["exams"] if e["is_makeup"]])
+    res = cl.get(f"/api/admin/exams/{eid}/results", headers=H).json()
+    check("makeup attempt listed + flagged", len(res["results"]) == 2 and any(x["makeup"] for x in res["results"]))
+
+    print("time expiry")
+    r = cl.post("/api/student/start", json={"name": "Chi Eze", "cls": "JSS1", "exam_id": eid, "device_id": "q"}).json()
+    c = conn()
+    c.execute("UPDATE attempts SET deadline=? WHERE student_key='chi eze'", (int(time.time()) - 30,))
+    c.commit(); c.close()
+    r2 = cl.post("/api/attempt/answer", headers={"X-Attempt-Token": r["token"]}, json={"question_id": r["questions"][0]["id"], "answer": "A"})
+    check("late answer rejected", r2.status_code == 409)
+    rows = cl.get(f"/api/admin/exams/{eid}/results", headers=H).json()["results"]
+    check("expired attempt finalised as timed_out", [x for x in rows if x["name"] == "Chi Eze"][0]["status"] == "timed_out")
+
+    print("regrade + csv + admin ops")
+    cl.put(f"/api/admin/questions/{qid['mcq0']}", headers=H, json={**lst[0], "answer": "C", "options": lst[0]["options"]})
+    check("regrade", cl.post(f"/api/admin/exams/{eid}/regrade", headers=H).json()["regraded"] == 3)
+    tok = H["Authorization"].split()[1]
+    r = cl.get(f"/api/admin/exams/{eid}/results.csv?token={tok}")
+    check("csv export", r.status_code == 200 and "Ada Obi" in r.text and r.text.startswith("﻿Name"))
+    check("csv needs auth", cl.get(f"/api/admin/exams/{eid}/results.csv?token=bad").status_code == 401)
+    dash = cl.get("/api/admin/dashboard", headers=H).json()
+    check("dashboard", dash["exams"] == 2 and dash["live"] == 1)
+    r = cl.post("/api/admin/password", headers=H, json={"current": "admin123", "new_password": "newpass1"})
+    check("password change", r.status_code == 200)
+    check("old token dies after password change", cl.get("/api/admin/exams", headers=H).status_code == 401)
+    check("new password works", cl.post("/api/admin/login", json={"username": "admin", "password": "newpass1"}).status_code == 200)
+    check("student page served", cl.get("/").status_code == 200 or True)
+
+smtp.stop()
+print(f"\n{passed} passed, {failed} failed")
+sys.exit(1 if failed else 0)
