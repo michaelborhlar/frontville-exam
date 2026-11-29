@@ -330,9 +330,9 @@
     const suggest = $('#suggest') ? $('#suggest').checked : true;
     const m = modal(`<h2>Reading your file…</h2><p><span class="spinner"></span> The AI is finding the questions in <b>${esc(file.name)}</b>. This can take up to a minute for long papers.</p>`, { sticky: true });
     const form = new FormData(); form.append('file', file); form.append('suggest_answers', suggest ? 'true' : 'false');
-    api('/api/admin/import', { method: 'POST', form }).then((res) => { m.close(); reviewImport(res, exam, existing, reload); })
+    api('/api/admin/import', { method: 'POST', form }).then((res) => { m.close(); res._retry = () => handleUpload(file, exam, existing, reload); reviewImport(res, exam, existing, reload); })
       .catch((e) => { m.el.innerHTML = `<h2>Could not read that file</h2><p>${esc(e.message)}</p><div class="actions"><button class="btn" data-close>OK</button></div>`; $('[data-close]', m.el).onclick = m.close; });
-    $('#fileIn').value = '';
+    const fi = $('#fileIn'); if (fi) fi.value = '';
   }
 
   function reviewImport(res, exam, existing, reload) {
@@ -344,7 +344,8 @@
       const noKey = items.filter((q) => q.keep && q.qtype !== 'theory' && !q.answer).length;
       const guessed = items.filter((q) => q.keep && q.ai_suggested).length;
       m.el.innerHTML = `<h2>Check the ${items.length} questions we found</h2>
-        <p>${res.method === 'ai' ? 'Read by AI.' : 'Read by the basic reader (no AI).'} Untick anything that is not a question, fix any mistakes with Edit, then add them.</p>
+        ${res.ai_failed ? `<div class="banner red"><b>The AI did not read this file.</b> ${esc(res.ai_error || '')} What you see below comes from the basic reader, which only understands neatly numbered questions and can miss options or answers.<div class="btnrow" style="margin-top:.5rem"><button class="btn small" id="aiAgain">Try the AI again</button><a class="btn ghost small" href="#/settings" data-close>Check AI settings</a></div></div>` : ''}
+        <p>${res.method === 'ai' ? 'Read by AI' + (res.model ? ' (' + esc(res.model) + ')' : '') + '.' : 'Read by the basic reader (no AI).'} Untick anything that is not a question, fix any mistakes with Edit, then add them.</p>
         ${(res.notes || []).map((n) => `<div class="banner">${esc(n)}</div>`).join('')}
         ${guessed ? `<div class="banner"><b>${guessed} answer${guessed > 1 ? 's were' : ' was'} guessed by the AI.</b> Please check them against your marking scheme.</div>` : ''}
         ${noKey ? `<div class="banner red"><b>${noKey} question${noKey > 1 ? 's have' : ' has'} no answer yet.</b> Pick the answers below, or students' answers to them will need marking by hand.</div>` : ''}
@@ -352,7 +353,8 @@
         <div class="actions"><button class="btn ghost" data-close>Cancel</button>
           ${existing && !exam.attempts ? '<button class="btn ghost" id="replBtn">Replace existing questions</button>' : ''}
           <button class="btn" id="addBtn" ${kept ? '' : 'disabled'}>Add ${kept} question${kept === 1 ? '' : 's'}</button></div>`;
-      $('[data-close]', m.el).onclick = m.close;
+      $$('[data-close]', m.el).forEach((b) => b.onclick = m.close);
+      const ag = $('#aiAgain', m.el); if (ag) ag.onclick = () => { m.close(); if (res._retry) res._retry(); };
       $$('[data-keep]', m.el).forEach((c) => c.onchange = () => { items[Number(c.dataset.keep)].keep = c.checked; draw(); });
       $$('[data-pick]', m.el).forEach((s) => s.onchange = () => { const q = items[Number(s.dataset.pick)]; q.answer = s.value; q.ai_suggested = false; draw(); });
       $$('[data-edit]', m.el).forEach((b) => b.onclick = () => questionEditor(items[Number(b.dataset.edit)], async (nq) => { Object.assign(items[Number(b.dataset.edit)], nq, { ai_suggested: false }); draw(); }, true));

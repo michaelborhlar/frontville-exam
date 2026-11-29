@@ -34,22 +34,46 @@ smtp.start()
 gem_calls = []
 
 
+FAKE = {"mode": "default"}
+MODELS = ["gemini-3.8-flash-image", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash",
+          "gemini-3.6-flash-tts", "gemini-3.6-flash-live"]
+
+
 class Fake(BaseHTTPRequestHandler):
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        gem_calls.append((self.path, self.headers.get("x-goog-api-key"), body))
-        out = {"subject": "Basic Science", "questions": [
-            {"type": "mcq", "text": "1. Water boils at?", "options": ["A. 50C", "B. 100C", "C. 0C", "D. 70C"],
-             "answer": "B", "marks": None, "ai_suggested": False},
-            {"type": "short", "text": "The chemical symbol for gold is ____", "options": [], "answer": "Au", "ai_suggested": True},
-        ]}
-        resp = {"candidates": [{"content": {"parts": [{"text": json.dumps(out)}]}}]}
-        data = json.dumps(resp).encode()
-        self.send_response(200)
+    def _send(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def do_GET(self):
+        self._send(200, {"models": [{"name": "models/" + m, "supportedGenerationMethods": ["generateContent"]} for m in MODELS]})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        gem_calls.append((self.path, self.headers.get("x-goog-api-key"), body))
+        if "gemini-3.8-flash:" in self.path:  # newest model not open to this key
+            return self._send(404, {"error": {"message": "models/gemini-3.8-flash is not found"}})
+        text = body["contents"][0]["parts"][-1]["text"]
+        if text.startswith("QUESTIONS:"):
+            out = {"answers": [{"id": 0, "answer": "B"}, {"id": 1, "answer": "C. 12"}]}
+        elif FAKE["mode"] == "noanswers":
+            out = {"subject": None, "questions": [
+                {"type": "mcq", "text": "5 + 7 = ?", "options": ["10", "11", "12", "13"], "answer": None},
+                {"type": "mcq", "text": "Largest planet?", "options": ["Mars", "Jupiter", "Venus"], "answer": None},
+                {"type": "theory", "text": "Explain gravity.", "options": [], "answer": None}]}
+        elif FAKE["mode"] == "incomplete":
+            n = 6 if "[CHECK]" in text else 2
+            out = {"subject": None, "questions": [{"type": "short", "text": f"Item {i}?", "options": [], "answer": "x"} for i in range(1, n + 1)]}
+        else:
+            out = {"subject": "Basic Science", "questions": [
+                {"type": "mcq", "text": "1. Water boils at?", "options": ["A. 50C", "B. 100C", "C. 0C", "D. 70C"],
+                 "answer": "B", "marks": None, "ai_suggested": False},
+                {"type": "short", "text": "The chemical symbol for gold is ____", "options": [], "answer": "Au", "ai_suggested": True},
+            ]}
+        self._send(200, {"candidates": [{"content": {"parts": [{"text": json.dumps(out)}]}}]})
 
     def log_message(self, *a):
         pass
@@ -173,6 +197,7 @@ with TestClient(app) as cl:
                                                   "ai_base_url": "http://127.0.0.1:8026"})
     r = cl.post("/api/admin/test-ai", headers=H)
     check("test-ai ok", r.status_code == 200, r.text)
+    check("model chosen automatically (newest text Flash that works)", "gemini-3.6-flash" in r.text, r.text)
     r = cl.post("/api/admin/import", headers=H, files={"file": ("paper.txt", DOC.encode(), "text/plain")})
     j = r.json()
     check("ai import used", j["method"] == "ai" and len(j["questions"]) == 2, r.text[:300])
@@ -185,12 +210,27 @@ with TestClient(app) as cl:
     r = cl.post("/api/admin/import", headers=H, files={"file": ("pic.png", png, "image/png")})
     check("image goes to vision", r.status_code == 200 and "inline_data" in json.dumps(gem_calls[-1][2]["contents"]))
 
+    print("AI: answer suggestions + completeness check")
+    FAKE["mode"] = "noanswers"
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("p.txt", b"5 + 7 = ? options 10 11 12 13", "text/plain")}, data={"suggest_answers": "true"})
+    j = r.json()
+    check("missing answers suggested by AI", [q["answer"] for q in j["questions"]] == ["B", "C", ""] and j["questions"][0]["ai_suggested"], r.text[:300])
+    check("suggestion noted", any("suggested" in n for n in j["notes"]), str(j["notes"]))
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("p.txt", b"5 + 7 = ? options 10 11 12 13", "text/plain")}, data={"suggest_answers": "false"})
+    check("no suggestions when switched off", all(not q["answer"] for q in r.json()["questions"]), r.text[:200])
+    FAKE["mode"] = "incomplete"
+    six = "\n".join(f"{i}. Item {i}?" for i in range(1, 7))
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("six.txt", six.encode(), "text/plain")})
+    check("missing questions are re-read", len(r.json()["questions"]) == 6, r.text[:200])
+    FAKE["mode"] = "default"
+
     print("save questions")
     basic = cl.post("/api/admin/import", headers=H, files={"file": ("paper.txt", DOC.encode(), "text/plain")}).json()
     # re-use basic parse results by forcing it: remove key to force basic
     cl.put("/api/admin/settings", headers=H, json={"ai_base_url": "http://127.0.0.1:1"})
     j = cl.post("/api/admin/import", headers=H, files={"file": ("paper.txt", DOC.encode(), "text/plain")}).json()
     check("ai failure falls back to basic", j["method"] == "basic" and any("basic reader" in n for n in j["notes"]), str(j["notes"]))
+    check("ai failure is flagged with a reason", j.get("ai_failed") is True and j.get("ai_error"), str(j.get("ai_error")))
     qs = j["questions"]
     qs[1]["answer"] = "Abuja"
     r = cl.post(f"/api/admin/exams/{eid}/questions/bulk", headers=H, json={"questions": qs, "mode": "append"})

@@ -43,7 +43,7 @@ def ai_config() -> dict:
     model = get_setting("ai_model", "") or os.environ.get("AI_MODEL", "")
     base = get_setting("ai_base_url", "") or os.environ.get("AI_BASE_URL", "")
     if not model:
-        model = {"gemini": "gemini-2.5-flash", "groq": "llama-3.3-70b-versatile"}.get(provider, "")
+        model = {"gemini": "auto", "groq": "llama-3.3-70b-versatile"}.get(provider, "")
     if not base:
         base = {
             "gemini": "https://generativelanguage.googleapis.com",
@@ -178,9 +178,11 @@ def read_document(filename: str, data: bytes) -> dict:
 
 # --------------------------------------------------------------------------- prompt
 
-SYSTEM_PROMPT = """You are an exam-paper reader for a Nigerian secondary school (JSS1 to SSS1).
-You receive the raw content of a teacher's document (it can be in ANY layout or template) and must
-find every exam question in it and return them as clean structured JSON.
+SYSTEM_PROMPT = """You are an expert exam-paper reader for a Nigerian secondary school (JSS1 to SSS1).
+You receive the raw text (or pictures) of a teacher's document. The layout is UNPREDICTABLE: it may come from
+Word, PDF or a photo, with broken line breaks, tables, columns, missing numbers, typos, mixed styles. Do not rely
+on a fixed pattern. READ it the way an experienced teacher would, understand what is a question and what belongs
+to it, and return every question as clean structured JSON.
 
 Return ONLY JSON in exactly this shape:
 {"subject": string or null,
@@ -193,28 +195,46 @@ Return ONLY JSON in exactly this shape:
     "ai_suggested": boolean}
  ]}
 
-Rules:
-- Decide for yourself what is a question. Ignore school names, titles, class, time allowed, general
-  instructions, page numbers, headers/footers and the teacher's name. Never invent questions.
-- type "mcq": a question with listed options (A,B,C,D / a,b,c,d / 1,2,3,4 / bullets). Put the option
-  text in "options" WITHOUT the letter or number label. "answer" is the correct option LETTER
-  ("A" for the first option, "B" for the second, ...).
-- type "short": fill-in-the-blank or one-word / one-line answer questions (e.g. "The capital of Nigeria is ____").
-  "options" is []. "answer" is the correct word/number; separate acceptable alternatives with "|".
-- type "theory": questions needing a written/working-out answer (explain, describe, calculate and show
-  working, essay). "options" is []. "answer" is a short model answer or null.
-- Keep the question wording as written (fix only obvious spacing problems). Do not include the question
-  number in "text". Write maths in plain text: x^2, sqrt(16), 3/4, 5 x 6.
-- If several questions share a passage, table or instruction (e.g. "Read the passage below"), repeat that
-  shared text at the start of each question that needs it so every question can stand alone.
-- Find the correct answers if the document contains them anywhere (answer key, marking scheme, ticked or
-  bold or underlined option, "Answer: B"). Match them to questions by the document's own numbering.
-- {suggest_rule}
-- "marks": use the mark given in the document, otherwise null.
-- Keep questions in the document's order. Output valid JSON only, no commentary."""
+HOW TO READ
+- Find EVERY question, in the document's order. Never skip, merge or invent questions. If the numbering shows
+  questions 1 to 40, you must return 40 (unless the document itself skips a number).
+- Ignore school name, title, class, time allowed, general instructions ("Answer all questions"), section headings
+  ("Section A"), page numbers, headers/footers and the teacher's name. A section heading's instruction
+  (e.g. "Choose the correct option", "Fill in the gaps") tells you the TYPE of the questions below it.
+- Options come in many forms: "A. B. C. D.", "(a) (b) (c) (d)", "a) b)", "i. ii. iii.", "1. 2. 3.", bullets, one
+  per line, several on one line, in a table, or in columns. Recognise all of them. Options belong to the question
+  right above them. A long question can have text on several lines: join it into one sentence.
+- Options are NEVER part of "text". Put each option's words in "options" WITHOUT its letter/number label and
+  without trailing punctuation that is only part of the layout. Keep the original order. A 5th option (E) is fine.
+- Options such as "All of the above" or "None of the above" are normal options: keep them.
+- If several questions share a passage, diagram description, table or instruction ("Read the passage below and
+  answer questions 5 to 8"), copy that shared text at the start of each question that needs it so every
+  question stands alone.
+- Keep wording faithful. Fix only obvious spacing/typo damage from PDF extraction (e.g. broken words, "fi rst",
+  stray hyphens at line ends). Do not rewrite or improve the question. Remove the question number from "text".
+- Write maths in plain text: x^2, sqrt(16), 3/4, 5 x 6, 45 degrees.
 
-SUGGEST_ON = ('If the document gives NO answer for a question, work out the most likely correct answer yourself '
-              'and set "ai_suggested": true for that question. If you are not sure, leave "answer" null.')
+TYPES
+- "mcq": has listed options. "answer" = the correct option LETTER ("A" for the first option, "B" the second...).
+- "short": fill-in-the-blank, one-word, true/false without options, or one-line answer. "options" is []. "answer" is
+  the correct word or number; separate acceptable alternatives with "|".
+- "theory": needs a written or worked answer (explain, describe, list, define, calculate showing working, essay).
+  "options" is []. "answer" is null (or a very short model answer if the document gives one).
+
+ANSWERS IN THE DOCUMENT
+- Look everywhere for answers and use them: an answer key at the end ("1. B  2. D", "1-B", "Answers: 1B 2C",
+  a table of number/answer), "Answer: C" under a question, a ticked/starred/bold/underlined/circled/highlighted
+  option, "Ans." lines, or a marking scheme. Match them to questions using the document's own numbering.
+  For an mcq, convert the answer to the option LETTER even if the key gives the option's words.
+- A key may give answers for fill-in questions by number as well. Use it.
+- {suggest_rule}
+- "marks": use the mark stated for that question (or its section) if there is one, otherwise null.
+
+Output valid JSON only, no commentary, no markdown fences."""
+
+SUGGEST_ON = ('If the document gives NO answer for an mcq or short question, solve it yourself as a careful '
+              'teacher would and ALWAYS give your best answer (for an mcq the option letter), with "ai_suggested": '
+              'true. Only leave "answer" null for theory questions. Never leave an mcq without an answer.')
 SUGGEST_OFF = 'If the document gives no answer for a question, set "answer" to null. "ai_suggested" is always false.'
 
 # --------------------------------------------------------------------------- HTTP / providers
@@ -233,7 +253,7 @@ def _friendly(r: httpx.Response, cfg: dict) -> str:
     if r.status_code in (401, 403) or "API key" in msg:
         return "The AI key was rejected. Check the key in Settings → AI."
     if r.status_code == 404:
-        return f"AI model '{cfg['model']}' was not found. Change the model name in Settings → AI."
+        return f"AI model '{cfg['model']}' was not found. Leave the model box empty in Settings → AI to pick one automatically."
     if r.status_code == 429:
         return "The free AI limit has been reached for now. Wait a minute and try again."
     return f"AI service error ({r.status_code}): {msg[:200]}"
@@ -258,24 +278,83 @@ def _post(url: str, body: dict, headers: dict, cfg: dict) -> dict:
     raise AIError(last)
 
 
+_NOT_TEXT = re.compile(r"image|tts|live|audio|embed|native|computer|robot|vision|learnlm|gemma|imagen|veo|aqa|"
+                       r"thinking|exp|dialog|research|banana|deep", re.I)
+_FLASH = re.compile(r"^gemini-(\d+(?:\.\d+)?)-flash(-lite)?(-preview[\w\-.]*)?$")
+_model_cache: dict = {}
+
+
+def _candidate_models(cfg) -> list[str]:
+    """Newest working Flash models for this key, best first (cached for an hour)."""
+    hit = _model_cache.get(cfg["key"])
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    found, token = [], ""
+    for _ in range(5):
+        url = f"{cfg['base']}/v1beta/models?pageSize=200" + (f"&pageToken={token}" if token else "")
+        try:
+            r = httpx.get(url, headers={"x-goog-api-key": cfg["key"]}, timeout=30)
+        except httpx.HTTPError as e:
+            raise AIError(f"Could not reach the AI service ({type(e).__name__}).")
+        if r.status_code != 200:
+            raise AIError(_friendly(r, cfg))
+        j = r.json()
+        for m in j.get("models", []):
+            name = str(m.get("name", "")).replace("models/", "")
+            if "generateContent" in (m.get("supportedGenerationMethods") or []) and not _NOT_TEXT.search(name):
+                mm = _FLASH.match(name)
+                if mm:
+                    ver = tuple(int(x) for x in mm.group(1).split("."))
+                    found.append((ver, not mm.group(3), not mm.group(2), name))
+        token = j.get("nextPageToken") or ""
+        if not token:
+            break
+    # newest version first; inside a version: stable before preview, full Flash before Flash-Lite
+    found.sort(reverse=True)
+    names = [f[3] for f in found] or ["gemini-flash-latest", "gemini-2.5-flash"]
+    _model_cache[cfg["key"]] = (time.time(), names)
+    return names
+
+
+def _gemini_body(model, system, parts):
+    gen = {"responseMimeType": "application/json"}
+    if not model.startswith("gemini-3"):  # Gemini 3 works best at its default temperature
+        gen["temperature"] = 0.1
+    return {"systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": parts}], "generationConfig": gen}
+
+
 def _call_gemini(cfg, system, user_text, inline=None) -> str:
-    url = f"{cfg['base']}/v1beta/models/{cfg['model']}:generateContent"
     parts = [{"text": user_text}]
     if inline:
         parts.insert(0, {"inline_data": {"mime_type": inline[0],
                                          "data": base64.b64encode(inline[1]).decode()}})
-    body = {
-        "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-    }
-    data = _post(url, body, {"x-goog-api-key": cfg["key"]}, cfg)
+    auto = cfg["model"] == "auto"
+    models = _candidate_models(cfg)[:4] if auto else [cfg["model"]]
+    data, last_err = None, None
+    for model in models:
+        url = f"{cfg['base']}/v1beta/models/{model}:generateContent"
+        try:
+            data = _post(url, _gemini_body(model, system, parts), {"x-goog-api-key": cfg["key"]},
+                         dict(cfg, model=model))
+            if auto:  # remember the one that worked
+                _model_cache[cfg["key"]] = (time.time(), [model] + [m for m in _candidate_models(cfg) if m != model])
+                cfg["used_model"] = model
+            break
+        except AIError as e:
+            last_err = e
+            if auto and ("not found" in str(e).lower() or "not available" in str(e).lower()):
+                continue  # this model is not open to this key: try the next one
+            raise
+    if data is None:
+        _model_cache.pop(cfg["key"], None)
+        raise last_err or AIError("No Gemini model could be used with this key.")
     cands = data.get("candidates") or []
     if not cands:
         reason = (data.get("promptFeedback") or {}).get("blockReason", "empty answer")
         raise AIError(f"The AI returned nothing ({reason}).")
     parts = (cands[0].get("content") or {}).get("parts") or []
-    return "".join(p.get("text", "") for p in parts)
+    return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
 def _call_openai_compat(cfg, system, user_text) -> str:
@@ -307,7 +386,7 @@ def test_ai() -> str:
     if not (cfg["key"] and cfg["model"] and cfg["base"]):
         raise AIError("AI is not set up yet. Add a key in Settings → AI.")
     out = _ask(cfg, 'Reply with JSON only: {"ok": true, "word": "ready"}', "Say ready as JSON.")
-    return f"{cfg['provider']} / {cfg['model']} replied: {out.strip()[:80]}"
+    return f"{cfg['provider']} / {cfg.get('used_model') or cfg['model']} replied: {out.strip()[:80]}"
 
 
 # --------------------------------------------------------------------------- JSON handling
@@ -514,16 +593,99 @@ def basic_parse(text: str) -> list[dict]:
 # --------------------------------------------------------------------------- main entry
 
 
+SUGGEST_SYSTEM = """You are a careful, experienced Nigerian secondary school teacher (JSS1 to SSS1).
+You are given exam questions without answers. For each one give the single best correct answer.
+- mcq: answer with the option LETTER only ("A" is the first option, "B" the second, ...).
+- short: answer with the correct word or number only (use "|" between acceptable alternatives).
+Work each question out properly before answering. If a question is ambiguous, choose the most likely intended answer.
+Return ONLY JSON: {"answers": [{"id": number, "answer": string}]} with one entry for every id given."""
+
+
+def _suggest_answers(cfg, items: list[dict]) -> int:
+    """Fill in missing answers for mcq/short questions. Returns how many were filled."""
+    todo = [(n, q) for n, q in enumerate(items)
+            if q["qtype"] in ("mcq", "short") and not q["answer"]]
+    filled = 0
+    for k in range(0, len(todo), 25):
+        batch = todo[k:k + 25]
+        payload = []
+        for n, q in batch:
+            e = {"id": n, "type": q["qtype"], "question": q["text"]}
+            if q["qtype"] == "mcq":
+                e["options"] = [f"{'ABCDEFGH'[j]}. {o}" for j, o in enumerate(q["options"])]
+            payload.append(e)
+        raw = _ask(cfg, SUGGEST_SYSTEM, "QUESTIONS:\n" + json.dumps(payload, ensure_ascii=False))
+        data = parse_json_loose(raw)
+        arr = data.get("answers", []) if isinstance(data, dict) else data
+        for a in arr if isinstance(arr, list) else []:
+            try:
+                n = int(a.get("id"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            q = items[n] if 0 <= n < len(items) else None
+            if not q or q["answer"] or q["qtype"] not in ("mcq", "short"):
+                continue
+            ans = str(a.get("answer") or "").strip()
+            if q["qtype"] == "mcq":
+                c = clean_question({"type": "mcq", "text": q["text"], "options": q["options"], "answer": ans})
+                ans = c["answer"] if c else ""
+            if ans:
+                q["answer"], q["ai_suggested"] = ans, True
+                filled += 1
+    return filled
+
+
+_NUM_LINE = re.compile(r"(?m)^\s*(?:Q(?:uestion)?\.?\s*)?(\d{1,3})\s*[\.\):\-]\s*\S")
+
+
+def _expected_count(chunk: str) -> int:
+    nums = {int(m.group(1)) for m in _NUM_LINE.finditer(chunk)}
+    nums = {n for n in nums if n <= 200}
+    if len(nums) < 5:
+        return 0
+    top = max(nums)
+    return top if len(nums) >= 0.7 * top else len(nums)
+
+
+def _read_chunk(cfg, system, chunk, n_total):
+    raw = _ask(cfg, system, "DOCUMENT:\n\n" + chunk)
+    data_j = parse_json_loose(raw)
+    qs = data_j.get("questions", []) if isinstance(data_j, dict) else data_j
+    subj = data_j.get("subject") if isinstance(data_j, dict) else None
+    qs = qs if isinstance(qs, list) else []
+    want = _expected_count(chunk) if n_total == 1 else 0  # numbering restarts between chunks; check whole files only
+    if want and len(qs) < 0.85 * want:
+        raw2 = _ask(cfg, system, f"DOCUMENT:\n\n{chunk}\n\n[CHECK] The numbering suggests about {want} questions "
+                                 f"but you returned {len(qs)}. Read the whole document again and return ALL the "
+                                 f"questions, including any you skipped.")
+        d2 = parse_json_loose(raw2)
+        q2 = d2.get("questions", []) if isinstance(d2, dict) else d2
+        if isinstance(q2, list) and len(q2) > len(qs):
+            qs = q2
+            subj = subj or (d2.get("subject") if isinstance(d2, dict) else None)
+    return qs, subj
+
+
 def extract_questions(filename: str, data: bytes, suggest_answers: bool = True) -> dict:
     doc = read_document(filename, data)
     notes = list(doc.get("notes", []))
     cfg = ai_config()
     subject = None
 
-    def finish(questions, method):
+    def finish(questions, method, **extra):
         cleaned = [c for c in (clean_question(q, suggest_answers) for q in questions) if c]
+        if method == "ai" and suggest_answers:
+            try:
+                n = _suggest_answers(cfg, cleaned)
+                if n:
+                    notes.append(f"The file had no answers for {n} question{'s' if n != 1 else ''}, "
+                                 f"so the AI suggested them. Please check those.")
+            except AIError as e:
+                notes.append(f"Answers could not be suggested by the AI ({e})")
         return {"questions": cleaned, "subject": subject, "method": method, "notes": notes,
-                "provider": cfg["provider"] if method == "ai" else None}
+                "provider": cfg["provider"] if method == "ai" else None,
+                "model": cfg.get("used_model") or (cfg["model"] if cfg["model"] != "auto" else None),
+                **extra}
 
     system = SYSTEM_PROMPT.replace("{suggest_rule}", SUGGEST_ON if suggest_answers else SUGGEST_OFF)
 
@@ -541,23 +703,22 @@ def extract_questions(filename: str, data: bytes, suggest_answers: bool = True) 
     if not text.strip():
         raise AIError("No readable text was found in that file.")
 
+    ai_error = ""
     if ai_configured():
         try:
             all_q = []
-            for n, chunk in enumerate(split_chunks(text), 1):
-                raw = _ask(cfg, system, "DOCUMENT:\n\n" + chunk)
-                data_j = parse_json_loose(raw)
-                qs = data_j.get("questions", []) if isinstance(data_j, dict) else data_j
-                if isinstance(data_j, dict) and data_j.get("subject") and not subject:
-                    subject = data_j["subject"]
+            chunks = split_chunks(text)
+            for chunk in chunks:
+                qs, subj = _read_chunk(cfg, system, chunk, len(chunks))
+                subject = subject or subj
                 all_q.extend(qs)
             if all_q:
                 return finish(all_q, "ai")
-            notes.append("The AI found no questions, so the basic reader was used instead.")
+            ai_error = "The AI did not find any questions in this file."
         except AIError as e:
-            notes.append(f"{e} The basic reader was used instead.")
-    else:
-        notes.append("AI is not set up yet, so the basic pattern reader was used. "
-                     "Add a free key in Settings → AI for much better results.")
-
-    return finish(basic_parse(text), "basic")
+            ai_error = str(e)
+        notes.append("The basic reader was used instead.")
+        return finish(basic_parse(text), "basic", ai_failed=True, ai_error=ai_error)
+    notes.append("AI is not set up yet, so the basic pattern reader was used. "
+                 "Add a free key in Settings → AI for much better results.")
+    return finish(basic_parse(text), "basic", ai_failed=False, ai_error="")

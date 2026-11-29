@@ -491,7 +491,7 @@ def get_settings(_=Depends(admin_required), c=Depends(get_db)):
         "has_smtp_pass": bool(g("smtp_pass")),
         "ai_provider": g("ai_provider"), "ai_model": g("ai_model"), "ai_base_url": g("ai_base_url"),
         "has_ai_key": bool(g("ai_key")), "ai_key_from_env": bool(not g("ai_key") and cfg["key"]),
-        "ai_default_model": cfg["model"] if not g("ai_model") else "",
+        "ai_default_model": ("Automatic: newest free Gemini Flash model" if cfg["model"] == "auto" else cfg["model"]) if not g("ai_model") else "",
         "admin_user": g("admin_user"), "default_password": g("admin_default_pw") == "1",
         "email_ready": mailer.configured(c), "ai_ready": ai.ai_configured(),
         "outbox": _outbox_stats(c),
