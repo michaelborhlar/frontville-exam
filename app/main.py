@@ -145,6 +145,8 @@ class SettingsIn(BaseModel):
     timezone: str | None = None
     email_mode: str | None = None
     notify_default: str | None = None
+    mail_provider: str | None = None
+    mail_api_key: str | None = None
     smtp_host: str | None = None
     smtp_port: int | None = None
     smtp_security: str | None = None
@@ -483,6 +485,7 @@ def get_settings(_=Depends(admin_required), c=Depends(get_db)):
         "school_name": g("school_name"), "classes": get_classes(c), "timezone": g("timezone"),
         "logo_url": "/api/logo?v=" + (g("logo_file") or "default"), "has_custom_logo": bool(g("logo_file")),
         "email_mode": g("email_mode"), "notify_default": g("notify_default"),
+        "mail_provider": g("mail_provider", "smtp") or "smtp", "has_mail_api_key": bool(g("mail_api_key")),
         "smtp_host": g("smtp_host"), "smtp_port": int(g("smtp_port", "587") or 587),
         "smtp_security": g("smtp_security"), "smtp_user": g("smtp_user"), "smtp_from": g("smtp_from"),
         "has_smtp_pass": bool(g("smtp_pass")),
@@ -535,6 +538,12 @@ def put_settings(b: SettingsIn, _=Depends(admin_required), c=Depends(get_db)):
         if b.ai_provider not in ("gemini", "groq", "openai_compatible"):
             raise HTTPException(400, "Invalid AI provider.")
         v["ai_provider"] = b.ai_provider
+    if b.mail_provider is not None:
+        if b.mail_provider not in ("smtp", "brevo", "resend"):
+            raise HTTPException(400, "Invalid email method.")
+        v["mail_provider"] = b.mail_provider
+    if b.mail_api_key:
+        v["mail_api_key"] = b.mail_api_key.strip()
     if b.smtp_pass:  # blank = keep existing
         v["smtp_pass"] = b.smtp_pass.replace(" ", "")  # Gmail app passwords are shown with spaces
     if b.ai_key:

@@ -137,6 +137,7 @@ legend { font-weight: 500; font-size: .92rem; color: var(--ink-2); padding: 0; m
   .qnav { width: 100%; display: flex; overflow-x: auto; overflow-y: hidden; border-right: 0; border-bottom: 1px solid var(--line); padding: .5rem; gap: .4rem; }
   .qn { width: 40px; height: 40px; flex: none; aspect-ratio: auto; }
   .ex-title span { display: none; }
+  #submitTopBtn .long { display: none; }
   .timer { font-size: 1.5rem; padding: .25rem .6rem; min-width: 4.4rem; }
   .exam-card { grid-template-columns: 1fr; }
 }
@@ -161,3 +162,5 @@ legend { font-weight: 500; font-size: .92rem; color: var(--ink-2); padding: 0; m
 .done .score span { color: var(--ink-2); font-size: 1.2rem; }
 .done .btn { margin-top: .6rem; }
 .loading { min-height: 100vh; display: grid; place-items: center; color: var(--blue); font-size: 1.1rem; gap: .6rem; text-align: center; }
+
+#submitTopBtn { box-shadow: 0 0 0 2px rgba(255,255,255,.85); }

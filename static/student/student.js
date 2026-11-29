@@ -228,6 +228,7 @@
           <div class="ex-title"><b>${esc(ex.title)}</b><span>${esc(S.name)} · ${esc(S.cls)}</span></div>
           <div class="ex-tools">
             ${hasCalc ? '<button class="btn soft small" id="calcBtn" aria-pressed="false">Calculator</button>' : ''}
+            <button class="btn red small" id="submitTopBtn">Submit<span class="long"> exam</span></button>
             <div class="timer" id="timer" role="timer" aria-label="Time left">--:--</div>
           </div>
         </header>
@@ -255,6 +256,7 @@
       document.getElementById('calcClose').onclick = () => toggle(false);
       if (window.innerWidth > 1000) toggle(false);
     }
+    document.getElementById('submitTopBtn').onclick = () => confirmFinish();
     document.getElementById('prevBtn').onclick = () => go(S.idx - 1);
     document.getElementById('nextBtn').onclick = () => (S.idx === S.qs.length - 1 ? confirmFinish() : go(S.idx + 1));
     drawNav(); drawQuestion();

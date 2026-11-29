@@ -135,6 +135,8 @@ DEFAULT_SETTINGS = {
     "admin_default_pw": "0",
     "email_mode": "each_answer",  # each_answer | on_submit | off
     "notify_default": "",
+    "mail_provider": "smtp",  # smtp | brevo | resend (brevo/resend send over HTTPS)
+    "mail_api_key": "",
     "smtp_host": "",
     "smtp_port": "587",
     "smtp_security": "starttls",  # starttls | ssl | none
@@ -147,7 +149,7 @@ DEFAULT_SETTINGS = {
     "ai_base_url": "",
 }
 
-SECRET_KEYS = {"smtp_pass", "ai_key", "admin_hash"}
+SECRET_KEYS = {"smtp_pass", "ai_key", "admin_hash", "mail_api_key"}
 
 
 # ---------- Postgres (optional): used when DATABASE_URL is set, e.g. a free Neon database ----------

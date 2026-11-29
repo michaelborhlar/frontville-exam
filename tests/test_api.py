@@ -323,6 +323,37 @@ with TestClient(app) as cl:
     r = cl.get(f"/api/admin/exams/{eid}/results.csv?token={tok}")
     check("csv export", r.status_code == 200 and "Ada Obi" in r.text and r.text.startswith("﻿Name"))
     check("csv needs auth", cl.get(f"/api/admin/exams/{eid}/results.csv?token=bad").status_code == 401)
+    print("email over HTTPS (Brevo / Resend)")
+    from app import mailer as _m
+    sent = []
+
+    class FakeResp:
+        def __init__(self, code, js): self.status_code, self._js, self.text = code, js, str(js)
+        def json(self): return self._js
+
+    def fake_post(url, **kw):
+        sent.append((url, kw))
+        if kw.get("headers", {}).get("api-key") == "bad":
+            return FakeResp(401, {"message": "Key not found"})
+        return FakeResp(201, {"id": "x"})
+    _m.httpx.post = fake_post
+    cl.put("/api/admin/settings", headers=H, json={"mail_provider": "brevo", "mail_api_key": "good-key", "smtp_from": "School <exam@frontville.test>"})
+    st = cl.get("/api/admin/settings", headers=H).json()
+    check("api key not leaked", "mail_api_key" not in st and st["has_mail_api_key"] and st["email_ready"])
+    r = cl.post("/api/admin/test-email", headers=H, json={"to": "me@example.com, you@example.com"})
+    check("brevo test email ok", r.status_code == 200, r.text)
+    u, kw = sent[-1]
+    check("brevo payload", u.endswith("/v3/smtp/email") and kw["headers"]["api-key"] == "good-key"
+          and [x["email"] for x in kw["json"]["to"]] == ["me@example.com", "you@example.com"]
+          and kw["json"]["sender"]["email"] == "exam@frontville.test")
+    cl.put("/api/admin/settings", headers=H, json={"mail_api_key": "bad"})
+    r = cl.post("/api/admin/test-email", headers=H, json={"to": "me@example.com"})
+    check("brevo error is shown", r.status_code >= 400 and "401" in r.text, r.text)
+    cl.put("/api/admin/settings", headers=H, json={"mail_provider": "resend", "mail_api_key": "good-key", "smtp_from": ""})
+    r = cl.post("/api/admin/test-email", headers=H, json={"to": "me@example.com"})
+    check("resend test email ok", r.status_code == 200 and sent[-1][0] == "https://api.resend.com/emails"
+          and sent[-1][1]["json"]["from"].endswith("<onboarding@resend.dev>"), r.text)
+
     dash = cl.get("/api/admin/dashboard", headers=H).json()
     check("dashboard", dash["exams"] == 2 and dash["live"] == 1)
     r = cl.post("/api/admin/password", headers=H, json={"current": "admin123", "new_password": "newpass1"})

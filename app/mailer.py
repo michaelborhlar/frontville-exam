@@ -9,7 +9,9 @@ import ssl
 import threading
 import time
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, parseaddr
+
+import httpx
 
 from .db import conn, get_setting, now, rest_if_idle
 
@@ -18,6 +20,8 @@ log = logging.getLogger("mailer")
 
 def smtp_cfg(c=None) -> dict:
     return {
+        "provider": get_setting("mail_provider", "smtp", c) or "smtp",
+        "api_key": get_setting("mail_api_key", "", c).strip(),
         "host": get_setting("smtp_host", "", c).strip(),
         "port": int(get_setting("smtp_port", "587", c) or 587),
         "security": get_setting("smtp_security", "starttls", c),
@@ -30,7 +34,40 @@ def smtp_cfg(c=None) -> dict:
 
 def configured(c=None) -> bool:
     cfg = smtp_cfg(c)
+    if cfg["provider"] == "brevo":
+        return bool(cfg["api_key"] and cfg["sender"])
+    if cfg["provider"] == "resend":
+        return bool(cfg["api_key"])
     return bool(cfg["host"] and (cfg["sender"] or cfg["user"]))
+
+
+def _split(to: str) -> list[str]:
+    return [x.strip() for x in str(to).replace(";", ",").split(",") if "@" in x]
+
+
+def _send_http(cfg: dict, to: str, subject: str, body: str):
+    """Send over HTTPS (port 443), which free hosts such as Render do not block."""
+    rcpt = _split(to)
+    if not rcpt:
+        raise RuntimeError("No valid recipient address.")
+    if cfg["provider"] == "brevo":
+        name, addr = parseaddr(cfg["sender"])
+        r = httpx.post("https://api.brevo.com/v3/smtp/email", timeout=25, trust_env=True,
+                       headers={"api-key": cfg["api_key"], "accept": "application/json"},
+                       json={"sender": {"name": name or cfg["school"], "email": addr},
+                             "to": [{"email": x} for x in rcpt], "subject": subject, "textContent": body})
+    else:  # resend
+        sender = cfg["sender"] or "onboarding@resend.dev"
+        r = httpx.post("https://api.resend.com/emails", timeout=25, trust_env=True,
+                       headers={"Authorization": "Bearer " + cfg["api_key"]},
+                       json={"from": f"{cfg['school']} <{parseaddr(sender)[1]}>", "to": rcpt,
+                             "subject": subject, "text": body})
+    if r.status_code >= 300:
+        try:
+            msg = r.json().get("message") or r.text
+        except Exception:
+            msg = r.text
+        raise RuntimeError(f"{cfg['provider']} said {r.status_code}: {str(msg)[:200]}")
 
 
 def recipients_for(c, exam_row) -> list[str]:
@@ -80,7 +117,11 @@ def _session(cfg: dict):
 def send_test(to: str) -> str:
     cfg = smtp_cfg()
     if not configured():
-        raise RuntimeError("Email is not set up yet. Fill in the mail server details first.")
+        raise RuntimeError("Email is not set up yet. Fill in the email details first.")
+    if cfg["provider"] != "smtp":
+        _send_http(cfg, to, "Test email from the exam platform",
+                   "If you can read this, exam emails will reach you. ✓")
+        return f"Test email sent to {to}"
     s = _session(cfg)
     try:
         s.send_message(_build(cfg, to, "Test email from the exam platform",
@@ -107,8 +148,9 @@ def _worker():
                     if rows:
                         busy = True
                         cfg = smtp_cfg(c)
+                        http = cfg["provider"] != "smtp"
                         try:
-                            s = _session(cfg)
+                            s = None if http else _session(cfg)
                         except Exception as e:  # login / connection failure -> back off all
                             for r in rows:
                                 _fail(c, r, f"Mail server error: {e}")
@@ -117,7 +159,10 @@ def _worker():
                             s = None
                         for r in rows:
                             try:
-                                s.send_message(_build(cfg, r["to_addr"], r["subject"], r["body"]))
+                                if http:
+                                    _send_http(cfg, r["to_addr"], r["subject"], r["body"])
+                                else:
+                                    s.send_message(_build(cfg, r["to_addr"], r["subject"], r["body"]))
                                 c.execute("UPDATE outbox SET status='sent', sent_at=?, last_error='' WHERE id=?",
                                           (now(), r["id"]))
                             except Exception as e:

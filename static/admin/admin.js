@@ -562,7 +562,11 @@
             <label class="check"><input type="radio" name="email_mode" value="on_submit" ${s.email_mode === 'on_submit' ? 'checked' : ''}><span>Once per student, when they finish<small>One email with every answer. Much lighter on the mail server.</small></span></label>
             <label class="check"><input type="radio" name="email_mode" value="off" ${s.email_mode === 'off' ? 'checked' : ''}><span>Do not send emails</span></label></div></fieldset>
           <label class="field">Staff emails that receive the answers<input type="text" name="notify_default" value="${esc(s.notify_default)}" placeholder="teacher@school.com, admin@school.com"><span class="hint">Separate with commas. You can set different emails for one exam in that exam's settings.</span></label>
-          <div class="grid2">
+          <label class="field">How to send<select name="mail_provider" id="mailProv">${[['brevo', 'Brevo (free, works on Render) - recommended'], ['resend', 'Resend (free, works on Render)'], ['smtp', 'Gmail / school mail server (SMTP)']].map(([v, l]) => `<option value="${v}" ${(s.mail_provider || 'smtp') === v ? 'selected' : ''}>${l}</option>`).join('')}</select><span class="hint">Free Render blocks normal SMTP email. Choose Brevo or Resend there. Use SMTP only on your own computer or a paid host.</span></label>
+          <div class="grid2" id="apiBox">
+            <label class="field">API key<input type="password" name="mail_api_key" autocomplete="new-password" placeholder="${s.has_mail_api_key ? 'Saved. Leave blank to keep it' : 'Paste your API key'}"></label>
+            <label class="field">Sender email<input type="text" name="api_from" value="${esc(s.smtp_from)}" placeholder="you@gmail.com"><span class="hint">Brevo: the address you verified as a sender. Resend: leave blank to use its test sender (it can only email your own Resend sign-up address).</span></label></div>
+          <div class="grid2" id="smtpBox">
             <label class="field">Mail server<input type="text" name="smtp_host" value="${esc(s.smtp_host)}" placeholder="smtp.gmail.com"></label>
             <label class="field">Port<input type="number" name="smtp_port" value="${s.smtp_port}"></label>
             <label class="field">Security<select name="smtp_security">${[['starttls', 'STARTTLS (port 587)'], ['ssl', 'SSL (port 465)'], ['none', 'None']].map(([v, l]) => `<option value="${v}" ${s.smtp_security === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -601,7 +605,9 @@
       }, $('button[type=submit]', form));
     };
     $('#schoolForm').addEventListener('submit', save($('#schoolForm'), (f) => ({ school_name: f.get('school_name'), classes: String(f.get('classes')).split(','), timezone: f.get('timezone').trim() })));
-    $('#mailForm').addEventListener('submit', save($('#mailForm'), (f) => ({ email_mode: f.get('email_mode'), notify_default: f.get('notify_default'), smtp_host: f.get('smtp_host'), smtp_port: Number(f.get('smtp_port')) || 587, smtp_security: f.get('smtp_security'), smtp_user: f.get('smtp_user'), smtp_pass: f.get('smtp_pass'), smtp_from: f.get('smtp_from') })));
+    $('#mailForm').addEventListener('submit', save($('#mailForm'), (f) => ({ email_mode: f.get('email_mode'), notify_default: f.get('notify_default'), smtp_host: f.get('smtp_host'), smtp_port: Number(f.get('smtp_port')) || 587, smtp_security: f.get('smtp_security'), smtp_user: f.get('smtp_user'), smtp_pass: f.get('smtp_pass'), smtp_from: (f.get('mail_provider') === 'smtp' ? f.get('smtp_from') : f.get('api_from')), mail_provider: f.get('mail_provider'), mail_api_key: f.get('mail_api_key') })));
+    const provSync = () => { const sm = $('#mailProv').value === 'smtp'; $('#smtpBox').hidden = !sm; $('#apiBox').hidden = sm; };
+    $('#mailProv').addEventListener('change', provSync); provSync();
     $('#aiForm').addEventListener('submit', save($('#aiForm'), (f) => ({ ai_provider: f.get('ai_provider'), ai_key: f.get('ai_key'), ai_model: f.get('ai_model'), ai_base_url: f.get('ai_base_url') })));
     $('#pwForm').addEventListener('submit', (e) => {
       e.preventDefault(); const f = new FormData(e.target);
