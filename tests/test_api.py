@@ -65,7 +65,8 @@ class Fake(BaseHTTPRequestHandler):
                 {"type": "mcq", "text": "Largest planet?", "options": ["Mars", "Jupiter", "Venus"], "answer": None},
                 {"type": "theory", "text": "Explain gravity.", "options": [], "answer": None}]}
         elif FAKE["mode"] == "incomplete":
-            n = 6 if "[CHECK]" in text else 2
+            FAKE["calls"] = FAKE.get("calls", 0) + 1
+            n = 2 if FAKE["calls"] == 1 else 6  # the first read misses questions; reading again finds them
             out = {"subject": None, "questions": [{"type": "short", "text": f"Item {i}?", "options": [], "answer": "x"} for i in range(1, n + 1)]}
         else:
             out = {"subject": "Basic Science", "questions": [
@@ -210,6 +211,27 @@ with TestClient(app) as cl:
     r = cl.post("/api/admin/import", headers=H, files={"file": ("pic.png", png, "image/png")})
     check("image goes to vision", r.status_code == 200 and "inline_data" in json.dumps(gem_calls[-1][2]["contents"]))
 
+    print("Word equations + automatic numbering")
+    import docx as _d2
+    from docx.oxml import parse_xml as _px
+    dd = _d2.Document()
+    pp = dd.add_paragraph("Find ", style="List Number")
+    pp._p.append(_px('<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:f><m:num><m:r><m:t>3</m:t></m:r></m:num><m:den><m:r><m:t>4</m:t></m:r></m:den></m:f><m:r><m:t>+</m:t></m:r><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:r><m:t>-</m:t></m:r><m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e><m:r><m:t>16</m:t></m:r></m:e></m:rad></m:oMath>'))
+    dd.add_paragraph("Second one", style="List Number")
+    bb = io.BytesIO(); dd.save(bb)
+    from app import ai as _ai
+    tx = _ai.read_document("m.docx", bb.getvalue())["text"]
+    check("equation text kept", "3/4+x²-√16" in tx, tx)
+    check("list numbers kept", tx.splitlines()[0].startswith("1. Find") and tx.splitlines()[1].startswith("2. Second"), tx)
+    cl.put("/api/admin/settings", headers=H, json={"ai_base_url": "http://127.0.0.1:8026"})
+    from reportlab.pdfgen import canvas as _cv
+    pb = io.BytesIO(); cv = _cv.Canvas(pb)
+    for k, ln in enumerate(["JSS2 Maths", "1. Solve 3x + 2 = 11", "A. 2   B. 3   C. 4   D. 5", "2. Simplify 2/4 + 1/4"]):
+        cv.drawString(60, 780 - 20 * k, ln)
+    cv.save()
+    r = cl.post("/api/admin/import", headers=H, files={"file": ("maths.pdf", pb.getvalue(), "application/pdf")})
+    check("typed PDF is shown to Gemini as real pages", r.status_code == 200 and r.json()["method"] == "ai"
+          and "application/pdf" in json.dumps(gem_calls[-1][2]["contents"]), r.text[:200])
     print("AI: answer suggestions + completeness check")
     FAKE["mode"] = "noanswers"
     r = cl.post("/api/admin/import", headers=H, files={"file": ("p.txt", b"5 + 7 = ? options 10 11 12 13", "text/plain")}, data={"suggest_answers": "true"})
@@ -219,6 +241,7 @@ with TestClient(app) as cl:
     r = cl.post("/api/admin/import", headers=H, files={"file": ("p.txt", b"5 + 7 = ? options 10 11 12 13", "text/plain")}, data={"suggest_answers": "false"})
     check("no suggestions when switched off", all(not q["answer"] for q in r.json()["questions"]), r.text[:200])
     FAKE["mode"] = "incomplete"
+    FAKE["calls"] = 0
     six = "\n".join(f"{i}. Item {i}?" for i in range(1, 7))
     r = cl.post("/api/admin/import", headers=H, files={"file": ("six.txt", six.encode(), "text/plain")})
     check("missing questions are re-read", len(r.json()["questions"]) == 6, r.text[:200])

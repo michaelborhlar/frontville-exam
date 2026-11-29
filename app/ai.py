@@ -61,33 +61,8 @@ def ai_configured() -> bool:
 
 
 def _docx_text(data: bytes) -> str:
-    import docx
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
-
-    d = docx.Document(io.BytesIO(data))
-    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    out = []
-    for child in d.element.body.iterchildren():
-        tag = child.tag.rsplit("}", 1)[-1]
-        if tag == "p":
-            t = Paragraph(child, d).text.strip()
-            if not t:
-                out.append("")
-                continue
-            numbered = child.find(f".//{ns}numPr") is not None
-            out.append(("• " if numbered else "") + t)
-        elif tag == "tbl":
-            tbl = Table(child, d)
-            for row in tbl.rows:
-                seen, cells = set(), []
-                for cell in row.cells:
-                    if id(cell._tc) in seen:
-                        continue
-                    seen.add(id(cell._tc))
-                    cells.append(cell.text.strip().replace("\n", " / "))
-                out.append(" | ".join(cells))
-    return "\n".join(out)
+    from .docxread import docx_text
+    return docx_text(data)
 
 
 def _odt_text(data: bytes) -> str:
@@ -143,7 +118,7 @@ def read_document(filename: str, data: bytes) -> dict:
             if len(text) < 20:
                 raise AIError("No readable text was found in this Word file. If the questions are pictures, "
                               "take clear photos or save the file as PDF and upload that.")
-            notes.append("Old Word file (.doc) read. Pictures inside it are not read; check the questions.")
+            notes.append("Old Word file (.doc) read. Pictures and equations made with the equation tool inside old .doc files cannot be read. If your paper has maths, open it in Word, save it as .docx and upload that.")
             return {"text": text, "notes": notes}
         elif ext in (".doc", ".dot") and data[:1] in (b"<", b"\xef"):
             ext = ".html"
@@ -154,7 +129,7 @@ def read_document(filename: str, data: bytes) -> dict:
         if len(text.strip()) < 40:
             notes.append("This PDF looks scanned (no selectable text), so it was read as pictures.")
             return {"inline": ("application/pdf", data), "notes": notes}
-        return {"text": text, "notes": notes}
+        return {"text": text, "pdf": ("application/pdf", data), "notes": notes}
     if ext == ".docx" or ext == ".dotx":
         return {"text": _docx_text(data), "notes": notes}
     if ext == ".odt":
@@ -212,7 +187,13 @@ HOW TO READ
   question stands alone.
 - Keep wording faithful. Fix only obvious spacing/typo damage from PDF extraction (e.g. broken words, "fi rst",
   stray hyphens at line ends). Do not rewrite or improve the question. Remove the question number from "text".
-- Write maths in plain text: x^2, sqrt(16), 3/4, 5 x 6, 45 degrees.
+- MATHS: copy every formula, number, unit and symbol exactly. Write it as readable plain text with Unicode symbols
+  so it looks right everywhere: powers x², x³, 10⁴ (use x^(n+1) when the power is longer), roots √16 and √(x+1),
+  fractions 3/4 and (x+1)/(x-1), × ÷ ± ≤ ≥ ≠ ≈ π θ °, angles ∠ABC, triangles △ABC, subscripts H₂O or a_n, percent %,
+  naira ₦. Never use LaTeX or dollar signs. Do not solve or simplify anything in the question text. Mixed numbers
+  like 2 1/3 stay as written. If part of a formula is unreadable, write your best reading rather than leaving it out.
+- A line ending with "[MARKED BY TEACHER]" means the teacher bolded, underlined or highlighted that option in the
+  document: treat it as the correct answer if the document gives no other key, and remove the marker text.
 
 TYPES
 - "mcq": has listed options. "answer" = the correct option LETTER ("A" for the first option, "B" the second...).
@@ -317,7 +298,7 @@ def _candidate_models(cfg) -> list[str]:
 
 
 def _gemini_body(model, system, parts):
-    gen = {"responseMimeType": "application/json"}
+    gen = {"responseMimeType": "application/json", "maxOutputTokens": 32768}
     if not model.startswith("gemini-3"):  # Gemini 3 works best at its default temperature
         gen["temperature"] = 0.1
     return {"systemInstruction": {"parts": [{"text": system}]},
@@ -501,25 +482,30 @@ KEY_RE = re.compile(r"(?im)^\s*(?:answers?(?:\s*key)?|answer\s*sheet|marking\s*s
                     r"|^\s*(?:answers?|answer\s*key|marking\s*scheme)\s*[:\-]")
 
 
-def split_chunks(text: str, size: int = 22000) -> list[str]:
+_NUM_LINE = re.compile(r"(?m)^\s*(?:Q(?:uestion)?\.?\s*)?(\d{1,3})\s*[\.\):\-]\s*\S")
+
+
+def split_chunks(text: str, size: int = 12000) -> list[str]:
+    """Cut a long document at the start of a numbered question (never in the middle of one)."""
     if len(text) <= size:
         return [text]
     key_tail = ""
     ms = list(KEY_RE.finditer(text))
     if ms and ms[-1].start() > len(text) * 0.6:
         key_tail = text[ms[-1].start():][:4000]
-    paras = re.split(r"\n\s*\n", text)
-    chunks, cur = [], ""
-    for p in paras:
-        if cur and len(cur) + len(p) > size:
-            chunks.append(cur)
-            cur = ""
-        cur += p + "\n\n"
-    if cur.strip():
-        chunks.append(cur)
+        text = text[:ms[-1].start()]
+    chunks, cur, n = [], [], 0
+    for line in text.split("\n"):
+        starts_q = bool(_NUM_LINE.match(line)) and not re.match(r"^\s*[\(\[]?[A-Ha-h][\)\]\.]\s", line)
+        if n >= size and (starts_q or n >= size * 1.5):
+            chunks.append("\n".join(cur))
+            cur, n = [], 0
+        cur.append(line)
+        n += len(line) + 1
+    if cur and "\n".join(cur).strip():
+        chunks.append("\n".join(cur))
     if key_tail:
-        chunks = [c if key_tail[:50] in c else c + "\n\n[ANSWER KEY FROM END OF DOCUMENT]\n" + key_tail
-                  for c in chunks]
+        chunks = [c + "\n\n[ANSWER KEY FROM END OF DOCUMENT]\n" + key_tail for c in chunks]
     return chunks
 
 
@@ -635,7 +621,6 @@ def _suggest_answers(cfg, items: list[dict]) -> int:
     return filled
 
 
-_NUM_LINE = re.compile(r"(?m)^\s*(?:Q(?:uestion)?\.?\s*)?(\d{1,3})\s*[\.\):\-]\s*\S")
 
 
 def _expected_count(chunk: str) -> int:
@@ -647,23 +632,21 @@ def _expected_count(chunk: str) -> int:
     return top if len(nums) >= 0.7 * top else len(nums)
 
 
-def _read_chunk(cfg, system, chunk, n_total):
+def _read_chunk(cfg, system, chunk):
     raw = _ask(cfg, system, "DOCUMENT:\n\n" + chunk)
     data_j = parse_json_loose(raw)
     qs = data_j.get("questions", []) if isinstance(data_j, dict) else data_j
     subj = data_j.get("subject") if isinstance(data_j, dict) else None
-    qs = qs if isinstance(qs, list) else []
-    want = _expected_count(chunk) if n_total == 1 else 0  # numbering restarts between chunks; check whole files only
-    if want and len(qs) < 0.85 * want:
-        raw2 = _ask(cfg, system, f"DOCUMENT:\n\n{chunk}\n\n[CHECK] The numbering suggests about {want} questions "
-                                 f"but you returned {len(qs)}. Read the whole document again and return ALL the "
-                                 f"questions, including any you skipped.")
-        d2 = parse_json_loose(raw2)
-        q2 = d2.get("questions", []) if isinstance(d2, dict) else d2
-        if isinstance(q2, list) and len(q2) > len(qs):
-            qs = q2
-            subj = subj or (d2.get("subject") if isinstance(d2, dict) else None)
-    return qs, subj
+    return (qs if isinstance(qs, list) else []), subj
+
+
+def _read_text(cfg, system, text, size):
+    out, subject = [], None
+    for chunk in split_chunks(text, size):
+        qs, subj = _read_chunk(cfg, system, chunk)
+        subject = subject or subj
+        out.extend(qs)
+    return out, subject
 
 
 def extract_questions(filename: str, data: bytes, suggest_answers: bool = True) -> dict:
@@ -706,14 +689,38 @@ def extract_questions(filename: str, data: bytes, suggest_answers: bool = True) 
     ai_error = ""
     if ai_configured():
         try:
-            all_q = []
-            chunks = split_chunks(text)
-            for chunk in chunks:
-                qs, subj = _read_chunk(cfg, system, chunk, len(chunks))
+            want = _expected_count(text)
+            best: list = []
+
+            def take(qs, subj=None):
+                nonlocal best, subject
+                if len(qs) > len(best):
+                    best = qs
                 subject = subject or subj
-                all_q.extend(qs)
-            if all_q:
-                return finish(all_q, "ai")
+
+            def enough():
+                return bool(best) and (not want or len(best) >= 0.9 * want)
+
+            if "pdf" in doc and cfg["provider"] == "gemini":
+                # Let the AI look at the real pages: it reads maths, columns and tables far better than extracted text.
+                try:
+                    raw = _ask(cfg, system, "Read this document and return the questions as JSON.", doc["pdf"])
+                    dj = parse_json_loose(raw)
+                    q1 = dj.get("questions", []) if isinstance(dj, dict) else dj
+                    take(q1 if isinstance(q1, list) else [], dj.get("subject") if isinstance(dj, dict) else None)
+                except AIError as e:
+                    notes.append(f"Reading the PDF pages directly did not work ({e}). Used its text instead.")
+            if not enough():
+                qs, subj = _read_text(cfg, system, text, 12000)
+                take(qs, subj)
+            if not enough() and want:  # still missing questions: read in smaller pieces
+                qs, subj = _read_text(cfg, system, text, 4500)
+                take(qs, subj)
+            if best:
+                if want and len(best) < 0.85 * want:
+                    notes.append(f"The paper seems to have about {want} questions but only {len(best)} were found. "
+                                 f"Please check for missing ones.")
+                return finish(best, "ai")
             ai_error = "The AI did not find any questions in this file."
         except AIError as e:
             ai_error = str(e)
