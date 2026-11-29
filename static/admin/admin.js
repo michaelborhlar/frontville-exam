@@ -293,9 +293,9 @@
     body.innerHTML = `
       <div class="drop ${dz}" id="drop">
         ${qs.length ? '' : '<div>'}
-        ${qs.length ? '<div><b>Add more questions from a file</b><p>Word, PDF, text or a photo of the paper. The AI finds the questions for you.</p></div>' : '<h3>Upload your question paper</h3><p>Drop a Word, PDF or text file here, or a photo of the paper. The AI finds the questions, options and answers in any layout. You check them before they are added.</p>'}
+        ${qs.length ? '<div><b>Add more questions from a file</b><p>Word (new or old .doc), PDF, text or a photo of the paper. The AI finds the questions for you.</p></div>' : '<h3>Upload your question paper</h3><p>Drop a Word (.docx or old .doc), PDF or text file here, or a photo of the paper. The AI finds the questions, options and answers in any layout. You check them before they are added.</p>'}
         <div class="btnrow" style="${qs.length ? '' : 'justify-content:center'}">
-          <label class="btn" for="fileIn">Choose a file</label><input type="file" id="fileIn" accept=".docx,.pdf,.txt,.md,.odt,.rtf,.html,.htm,.csv,.png,.jpg,.jpeg,.webp">
+          <label class="btn" for="fileIn">Choose a file</label><input type="file" id="fileIn" accept=".docx,.doc,.pdf,.txt,.md,.odt,.rtf,.html,.htm,.csv,.png,.jpg,.jpeg,.webp">
           <button class="btn ghost" id="addQ">Type a question</button></div>
         ${qs.length ? '' : '</div>'}
       </div>
@@ -449,12 +449,20 @@
   }
 
   /* ---------- results ---------- */
+  // Highest to lowest; students with the same percentage share a position (1, 2, 2, 4).
+  function ranked(list) {
+    const done = list.filter((r) => r.status !== 'in_progress').sort((a, b) => b.percent - a.percent || b.score - a.score || a.name.localeCompare(b.name));
+    let last = null;
+    done.forEach((r, i) => { r = Object.assign(r, { position: last && last.p === r.percent ? last.pos : i + 1 }); last = { p: r.percent, pos: r.position }; });
+    return done.concat(list.filter((r) => r.status === 'in_progress').map((r) => Object.assign(r, { position: '' })));
+  }
+
   async function tabResults(body, exam) {
     const data = await api(`/api/admin/exams/${exam.id}/results`);
     const s = A.settings || await loadSettings();
     let filter = '';
     const draw = () => {
-      const rows = data.results.filter((r) => !filter || r.class === filter);
+      const rows = ranked(data.results.filter((r) => !filter || r.class === filter));
       const sm = data.summary;
       body.innerHTML = `
         <div class="sumbar">
@@ -466,14 +474,19 @@
             <span style="flex:1"></span>
             <button class="btn ghost small" id="refB">Refresh</button>
             <button class="btn ghost small" id="regB" title="Use this after you change an answer in the questions">Re-mark after changing answers</button>
-            <button class="btn soft small" id="csvB">Download for Excel (CSV)</button>
+            <button class="btn soft small" id="pdfB">Save as PDF</button>
+            <button class="btn soft small" id="docB">Save as Word</button>
+            <button class="btn soft small" id="csvB">Excel (CSV)</button>
             <button class="btn small" id="prtB">Print result sheet</button></div>
-          ${rows.length ? `<div class="tablewrap"><table class="t"><thead><tr><th>Student</th><th>Class</th><th class="num">Score</th><th class="num">%</th><th>Grade</th><th>Status</th><th class="num">Left page</th><th class="num">Minutes</th><th></th></tr></thead><tbody>
-          ${rows.map((r) => `<tr><td><span class="name">${esc(r.name)}</span><small>${r.makeup ? 'Make-up · ' : ''}${esc(r.started)}</small></td><td>${esc(r.class)}</td><td class="num">${r.status === 'in_progress' ? '–' : fmtN(r.score) + ' / ' + fmtN(r.total)}${r.pending_manual ? '<small>needs marking</small>' : ''}</td><td class="num">${r.status === 'in_progress' ? '' : r.percent}</td><td>${r.status === 'in_progress' ? '' : gradeChip(r.grade)}</td><td>${attStatus(r.status)}</td><td class="num">${r.violations}</td><td class="num">${r.minutes == null ? '' : r.minutes}</td><td><div class="actions-cell"><button class="btn soft small" data-view="${r.id}">View</button></div></td></tr>`).join('')}</tbody></table></div>` : '<p class="empty-note">No results yet. They appear here as students start and finish.</p>'}
+          ${rows.length ? `<div class="tablewrap"><table class="t"><thead><tr><th class="num">Pos.</th><th>Student</th><th>Class</th><th class="num">Score</th><th class="num">%</th><th>Grade</th><th>Status</th><th class="num">Left page</th><th class="num">Minutes</th><th></th></tr></thead><tbody>
+          ${rows.map((r) => `<tr><td class="num">${r.position || ''}</td><td><span class="name">${esc(r.name)}</span><small>${r.makeup ? 'Make-up · ' : ''}${esc(r.started)}</small></td><td>${esc(r.class)}</td><td class="num">${r.status === 'in_progress' ? '–' : fmtN(r.score) + ' / ' + fmtN(r.total)}${r.pending_manual ? '<small>needs marking</small>' : ''}</td><td class="num">${r.status === 'in_progress' ? '' : r.percent}</td><td>${r.status === 'in_progress' ? '' : gradeChip(r.grade)}</td><td>${attStatus(r.status)}</td><td class="num">${r.violations}</td><td class="num">${r.minutes == null ? '' : r.minutes}</td><td><div class="actions-cell"><button class="btn soft small" data-view="${r.id}">View</button></div></td></tr>`).join('')}</tbody></table></div>` : '<p class="empty-note">No results yet. They appear here as students start and finish.</p>'}
         </section>`;
       $('#clsF').onchange = (e) => { filter = e.target.value; draw(); };
       $('#refB').onclick = () => route();
       $('#csvB').onclick = () => { location.href = `/api/admin/exams/${exam.id}/results.csv?token=${encodeURIComponent(A.token)}`; };
+      const dl = (ext) => { location.href = `/api/admin/exams/${exam.id}/results.${ext}?token=${encodeURIComponent(A.token)}&cls=${encodeURIComponent(filter)}`; };
+      $('#pdfB').onclick = () => dl('pdf');
+      $('#docB').onclick = () => dl('docx');
       $('#prtB').onclick = () => printSheet(exam, rows, filter);
       $('#regB').onclick = () => guard(async () => { const r = await api(`/api/admin/exams/${exam.id}/regrade`, { method: 'POST' }); toast(`Re-marked ${r.regraded} result${r.regraded === 1 ? '' : 's'}`, 'ok'); route(); });
       $$('[data-view]', body).forEach((b) => b.onclick = () => attemptModal(Number(b.dataset.view), () => route()));
@@ -518,7 +531,7 @@
     const w = window.open('', '_blank');
     if (!w) { toast('Please allow pop-ups to print.', 'error'); return; }
     const done = rows.filter((r) => r.status !== 'in_progress');
-    const sorted = done.slice().sort((a, b) => (a.class === b.class ? b.percent - a.percent : a.class.localeCompare(b.class)));
+    const sorted = done;
     w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(exam.title)} results</title><style>
       body{font-family:Arial,Helvetica,sans-serif;color:#161a3d;margin:28px}
       .h{display:flex;align-items:center;gap:18px;border-bottom:3px solid #25398f;padding-bottom:12px;margin-bottom:16px}
@@ -527,8 +540,8 @@
       @media print{button{display:none}}</style></head><body>
       <div class="h"><img src="${esc(s.logo_url || '/api/logo')}"><div><h1>${esc(s.school_name || '')}</h1><h2>${esc(exam.title)} · result sheet</h2>
       <p>${esc(exam.exam_type)}${exam.subject ? ' · ' + esc(exam.subject) : ''}${cls ? ' · ' + esc(cls) : ''} · ${esc(exam.start_label)}</p></div></div>
-      <table><thead><tr><th>S/N</th><th>Name</th><th>Class</th><th>Score</th><th>Out of</th><th>%</th><th>Grade</th><th>Remark</th></tr></thead><tbody>
-      ${sorted.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.name)}${r.makeup ? ' (make-up)' : ''}</td><td>${esc(r.class)}</td><td class="n">${fmtN(r.score)}</td><td class="n">${fmtN(r.total)}</td><td class="n">${r.percent}</td><td>${r.grade}</td><td>${r.pending_manual ? 'Marking not complete' : r.status === 'auto_submitted' ? 'Auto-submitted' : ''}</td></tr>`).join('')}
+      <table><thead><tr><th>Pos.</th><th>Name</th><th>Class</th><th>Score</th><th>Out of</th><th>%</th><th>Grade</th><th>Remark</th></tr></thead><tbody>
+      ${sorted.map((r, i) => `<tr><td>${r.position}</td><td>${esc(r.name)}${r.makeup ? ' (make-up)' : ''}</td><td>${esc(r.class)}</td><td class="n">${fmtN(r.score)}</td><td class="n">${fmtN(r.total)}</td><td class="n">${r.percent}</td><td>${r.grade}</td><td>${r.pending_manual ? 'Marking not complete' : r.status === 'auto_submitted' ? 'Auto-submitted' : ''}</td></tr>`).join('')}
       </tbody></table><p style="margin-top:14px">Grades: A 70–100, B 60–69, C 50–59, D 45–49, E 40–44, F below 40.</p>
       <button onclick="window.print()" style="margin-top:14px;padding:10px 18px;font-size:15px">Print</button></body></html>`);
     w.document.close();

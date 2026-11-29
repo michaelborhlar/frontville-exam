@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import ai, logic, mailer
+from . import ai, logic, mailer, reports
 from .config import MAX_UPLOAD_MB, STATIC_DIR, UPLOAD_DIR, USE_PG
 from .db import (conn, delete_file, epoch_to_local, get_classes, get_db, get_setting, rest_if_idle,
                  init_db, load_file, local_to_epoch, now, save_file, set_settings, touch)
@@ -955,7 +955,8 @@ def exam_results(exam_id: int, _=Depends(admin_required), c=Depends(get_db)):
     e = _get_exam(c, exam_id)
     logic.sweep_expired(c)
     rows = c.execute("SELECT * FROM attempts WHERE exam_id=? ORDER BY class, student_name", (exam_id,)).fetchall()
-    res = [_result_row(a) for a in rows]
+    res = reports.rank([_result_row(a) for a in rows])
+    res += sorted((_result_row(a) for a in rows if a["status"] == "in_progress"), key=lambda r: (r["class"], r["name"]))
     done = [r for r in res if r["status"] != "in_progress"]
     avg = sum(r["percent"] for r in done) / len(done) if done else 0
     return {"exam": logic.exam_dict(e), "results": res,
@@ -974,16 +975,55 @@ def results_csv(exam_id: int, token: str = "", c=Depends(get_db)):
     logic.sweep_expired(c)
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["Name", "Class", "Score", "Out of", "Percent", "Grade", "Status", "Left page (times)",
+    w.writerow(["Position", "Name", "Class", "Score", "Out of", "Percent", "Grade", "Status", "Left page (times)",
                 "Minutes used", "Make-up", "Needs marking"])
-    for a in c.execute("SELECT * FROM attempts WHERE exam_id=? ORDER BY class, student_name", (exam_id,)):
-        r = _result_row(a)
-        w.writerow([r["name"], r["class"], f"{r['score']:g}", f"{r['total']:g}", r["percent"], r["grade"],
+    allrows = c.execute("SELECT * FROM attempts WHERE exam_id=? ORDER BY class, student_name", (exam_id,)).fetchall()
+    ordered = reports.rank([_result_row(a) for a in allrows]) + [_result_row(a) for a in allrows if a["status"] == "in_progress"]
+    for r in ordered:
+        w.writerow([r.get("position", ""), r["name"], r["class"], f"{r['score']:g}", f"{r['total']:g}", r["percent"], r["grade"],
                     r["status"].replace("_", " "), r["violations"], r["minutes"] if r["minutes"] is not None else "",
                     "yes" if r["makeup"] else "", "yes" if r["pending_manual"] else ""])
     fn = "".join(ch if ch.isalnum() else "_" for ch in e["title"])[:40] or "results"
     return Response("﻿" + buf.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{fn}_results.csv"'})
+
+
+def _report(exam_id: int, token: str, cls: str, c):
+    body = verify_token(token, "admin")
+    if not body or body.get("pv") != get_setting("admin_hash", "", c)[-12:]:
+        raise HTTPException(401, "Please sign in.")
+    e = _get_exam(c, exam_id)
+    logic.sweep_expired(c)
+    rows = c.execute("SELECT * FROM attempts WHERE exam_id=?", (exam_id,)).fetchall()
+    rows = [_result_row(a) for a in rows if not cls or a["class"] == cls]
+    ranked = reports.rank(rows)
+    waiting = len([r for r in rows if r["status"] == "in_progress"])
+    f = get_setting("logo_file", "", c)
+    hit = load_file(c, f) if f else None
+    logo = hit[1] if hit else None
+    if not logo:
+        p = UPLOAD_DIR / f if f else None
+        logo = p.read_bytes() if p and p.is_file() else (STATIC_DIR / "default-logo.png").read_bytes()
+    fn = "".join(ch if ch.isalnum() else "_" for ch in e["title"])[:40] or "results"
+    if cls:
+        fn += "_" + "".join(ch if ch.isalnum() else "_" for ch in cls)
+    return get_setting("school_name", "School", c), logo, logic.exam_dict(e), ranked, waiting, fn
+
+
+@app.get("/api/admin/exams/{exam_id}/results.pdf")
+def results_pdf(exam_id: int, token: str = "", cls: str = "", c=Depends(get_db)):
+    school, logo, ex, ranked, waiting, fn = _report(exam_id, token, cls, c)
+    data = reports.build_pdf(school, logo, ex, ranked, cls, waiting)
+    return Response(data, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}_results.pdf"'})
+
+
+@app.get("/api/admin/exams/{exam_id}/results.docx")
+def results_docx(exam_id: int, token: str = "", cls: str = "", c=Depends(get_db)):
+    school, logo, ex, ranked, waiting, fn = _report(exam_id, token, cls, c)
+    data = reports.build_docx(school, logo, ex, ranked, cls, waiting)
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}_results.docx"'})
 
 
 @app.get("/api/admin/attempts/{aid}")
@@ -1074,6 +1114,11 @@ app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
 @app.get("/", include_in_schema=False)
 def student_page():
     return FileResponse(STATIC_DIR / "student" / "index.html")
+
+
+@app.get("/robots.txt", include_in_schema=False)
+def robots():
+    return Response("User-agent: *\nDisallow: /admin\n", media_type="text/plain")
 
 
 @app.get("/admin", include_in_schema=False)

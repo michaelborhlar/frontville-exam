@@ -23,8 +23,6 @@ legend { font-weight: 500; font-size: .92rem; color: var(--ink-2); padding: 0; m
 .step:focus-visible { outline-offset: 3px; }
 .entry .btn { justify-self: start; }
 .entry .err { color: var(--red); font-weight: 500; min-height: 1.4em; margin: 0; }
-.staff-link { margin-top: 2.5rem; font-size: .85rem; color: var(--ink-3); }
-.staff-link a { color: var(--ink-3); }
 
 /* ---------- exam list ---------- */
 .page { max-width: 880px; margin: 0 auto; padding: 1.4rem 1.2rem 3rem; }

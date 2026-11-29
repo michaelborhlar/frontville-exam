@@ -128,6 +128,25 @@ def read_document(filename: str, data: bytes) -> dict:
     """Returns {'text': str} or {'inline': (mime, bytes)} for vision, plus 'notes'."""
     ext = os.path.splitext(filename.lower())[1]
     notes: list[str] = []
+    # Trust what is inside the file over its name (e.g. a .docx saved as .doc, or an old .doc).
+    if ext in (".doc", ".dot", ".docx", ".dotx", ".docm", ""):
+        from .olddoc import OldDocError, doc_text, is_ole
+        if data[:2] == b"PK":
+            ext = ".docx"
+        elif data[:5] == b"{\\rtf":
+            ext = ".rtf"
+        elif is_ole(data):
+            try:
+                text = doc_text(data)
+            except OldDocError as e:
+                raise AIError(str(e))
+            if len(text) < 20:
+                raise AIError("No readable text was found in this Word file. If the questions are pictures, "
+                              "take clear photos or save the file as PDF and upload that.")
+            notes.append("Old Word file (.doc) read. Pictures inside it are not read; check the questions.")
+            return {"text": text, "notes": notes}
+        elif ext in (".doc", ".dot") and data[:1] in (b"<", b"\xef"):
+            ext = ".html"
     if ext in IMG_MIME:
         return {"inline": (IMG_MIME[ext], data), "notes": notes}
     if ext == ".pdf":
@@ -148,9 +167,6 @@ def read_document(filename: str, data: bytes) -> dict:
                 return {"text": data.decode(enc), "notes": notes}
             except Exception:
                 continue
-    if ext == ".doc":
-        raise AIError("Old Word files (.doc) cannot be read. Please open it in Word and "
-                      "'Save As' .docx (or PDF), then upload again.")
     if ext == ".rtf":
         s = data.decode("latin-1", "ignore")
         s = re.sub(r"\\par[d]?", "\n", s)

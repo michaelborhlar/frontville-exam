@@ -74,7 +74,6 @@
             <p class="err" id="entryErr" role="alert">${esc(msg || '')}</p>
             <button class="btn big" type="submit">Continue</button>
           </form>
-          <p class="staff-link"><a href="/admin">Teacher or admin? Sign in here</a></p>
         </section>
       </main>`;
     const steps = app.querySelectorAll('.step');

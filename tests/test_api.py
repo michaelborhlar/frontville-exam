@@ -321,8 +321,26 @@ with TestClient(app) as cl:
     check("regrade", cl.post(f"/api/admin/exams/{eid}/regrade", headers=H).json()["regraded"] == 3)
     tok = H["Authorization"].split()[1]
     r = cl.get(f"/api/admin/exams/{eid}/results.csv?token={tok}")
-    check("csv export", r.status_code == 200 and "Ada Obi" in r.text and r.text.startswith("﻿Name"))
+    check("csv export", r.status_code == 200 and "Ada Obi" in r.text and r.text.startswith("﻿Position,Name"))
     check("csv needs auth", cl.get(f"/api/admin/exams/{eid}/results.csv?token=bad").status_code == 401)
+    print("ranked results + PDF/Word + old .doc")
+    tok = H["Authorization"].split()[1]
+    res = cl.get(f"/api/admin/exams/{eid}/results", headers=H).json()["results"]
+    fin = [x["percent"] for x in res if x["status"] != "in_progress"]
+    check("results highest to lowest", fin == sorted(fin, reverse=True) and len(fin) >= 2, str(fin))
+    check("positions start at 1", res[0].get("position") == 1)
+    pdf = cl.get(f"/api/admin/exams/{eid}/results.pdf?token={tok}")
+    check("pdf downloads", pdf.status_code == 200 and pdf.content[:4] == b"%PDF" and "attachment" in pdf.headers["content-disposition"])
+    dx = cl.get(f"/api/admin/exams/{eid}/results.docx?token={tok}&cls=JSS1")
+    check("word downloads", dx.status_code == 200 and dx.content[:2] == b"PK")
+    import docx as _dx, io as _io
+    names = [row.cells[1].text for row in _dx.Document(_io.BytesIO(dx.content)).tables[0].rows[1:]]
+    check("word has ranked students", len(names) >= 1 and "Name" not in names, str(names))
+    check("report needs sign-in", cl.get(f"/api/admin/exams/{eid}/results.pdf").status_code == 401)
+    old = open(os.path.join(os.path.dirname(__file__), "sample.doc"), "rb").read()
+    ri = cl.post("/api/admin/import", headers=H, files={"file": ("old paper.doc", old, "application/msword")}, data={"suggest_answers": "false"})
+    check("old .doc is read", ri.status_code == 200 and len(ri.json()["questions"]) >= 2, ri.text[:200])
+
     print("email over HTTPS (Brevo / Resend)")
     from app import mailer as _m
     sent = []
